@@ -1,6 +1,6 @@
-/* AP116 M2. These two entry points run in separate realms. Their only
- * dependencies are the realm's built-ins and the explicitly passed M1 factory.
- * Worklet -> worker carries PCM. The main thread only receives summaries.
+/* AP116 M4. These entry points run in separate realms, using built-ins
+ * and the level and spectrum factories passed to the worker. Only the worker
+ * receives capture packets. The main thread reads the latest analysis view.
  */
 export function installCapture(name) {
   class Capture extends AudioWorkletProcessor {
@@ -77,36 +77,52 @@ export function installCapture(name) {
   registerProcessor(name, Capture);
 }
 
-export function installLevelWorker(createRun) {
-  self.onmessage = ({ data: { port, profile, packetFrames, poolSize } }) => {
-    let run, previous, pending;
+export function installLevelWorker(createRun, createSpectra, createKernel) {
+  self.onmessage = ({ data: { port, profile, packetFrames, poolSize, settings } }) => {
+    let run, spectra, previous, previousSpectrum, sentSpectrum, pending;
     let packets = 0, highWater = 0, busy = false;
     // At most one summary in transit and one replaceable pending summary.
     // Returning the display slot never controls PCM processing or recycling.
     function publish() {
       if (!busy && pending) {
+        // A level hop need not clone a whole waveform. An explicit null
+        // retires the old spectrum, an omitted field retains the last one.
+        if (pending.spectrum === sentSpectrum) delete pending.spectrum;
+        else sentSpectrum = pending.spectrum;
         self.postMessage(pending);
         pending = null;
         busy = true;
       }
     }
-    self.onmessage = () => { busy = false; publish(); };
+    self.onmessage = ({ data }) => {
+      // Piggyback at most one current settings change on a display return.
+      if (data) {
+        settings = data;
+        spectra?.configure(settings);
+      }
+      busy = false;
+      publish();
+    };
     port.onmessageerror = () => { throw new Error("Unreadable capture packet"); };
     port.onmessage = ({ data }) => {
       const { firstFrame, startFrame, samples, channels, dropped, freeAfterSend } = data;
       const { runId, configRevision } = profile;
       if (!run) {
-        run = createRun({ ...profile, firstFrame, layout: channels === 1 ? "mono" : "stereo" });
+        const observed = { ...profile, firstFrame, layout: channels === 1 ? "mono" : "stereo" };
+        run = createRun(observed);
+        if (settings) spectra = createSpectra(observed, settings, createKernel);
       }
       const planes = [samples.subarray(0, packetFrames)];
       if (channels === 2) planes.push(samples.subarray(packetFrames));
       const measurement = run.push({ runId, configRevision, startFrame, planes });
+      const spectrum = spectra?.push(startFrame, planes);
       port.postMessage(data, [samples.buffer]);
       packets++;
       highWater = Math.max(highWater, poolSize - freeAfterSend);
-      if (measurement !== previous) {
+      if (measurement !== previous || spectrum !== previousSpectrum) {
         previous = measurement;
-        pending = { measurement, packets, highWater, dropped };
+        previousSpectrum = spectrum;
+        pending = { measurement, spectrum, packets, highWater, dropped };
         publish();
       }
     };

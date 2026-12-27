@@ -89,7 +89,17 @@ function createAnalysisPanelUi({
     const floorMetadata=effectiveFloor === configuredFloor
       ? `Configured floor: ${formatHz(configuredFloor)}`
       : `Configured floor: ${formatHz(configuredFloor)} • Effective floor: ${formatHz(effectiveFloor)}`;
-    const text=`${settings.bands.count} bands • ${floorMetadata} • Sample rate: ${sample} • Nyquist: ${formatHz(m.nyquistHz)} • Configured ceiling: ${formatHz(configured)} • Effective ceiling: ${formatHz(effective)}`;
+    let engine = "";
+    if (frame?.engine === "pcm") {
+      const size = settings.audio.fftSize;
+      const resolution = m.sampleRateHz
+        ? ` • ${fmt(m.sampleRateHz / size, 2)} Hz/bin • ${fmt(1000 * size / m.sampleRateHz, 1)} ms window` : "";
+      engine = `PCM • ${frame.status}${resolution} • `;
+    } else if (frame?.engine === "legacy") {
+      engine = frame.status === "no-worklet" ? "AudioWorklet unavailable • Legacy analysis (deprecated) • "
+        : "Legacy analysis (deprecated) • ";
+    }
+    const text=`${engine}${settings.bands.count} bands • ${floorMetadata} • Sample rate: ${sample} • Nyquist: ${formatHz(m.nyquistHz)} • Configured ceiling: ${formatHz(configured)} • Effective ceiling: ${formatHz(effective)}`;
     if (ui.bandMeta.textContent !== text) ui.bandMeta.textContent=text;
   }
   function refresh(frame=null, forceHud=false) {
@@ -103,8 +113,18 @@ function createAnalysisPanelUi({
     if(ui.analysisPanel && ui.analysisPanel.style.display === "none") return;
     const time=now(); if(!forceHud && time-lastHudUpdateMs < CONFIG.ui.analysisHudIntervalMs) return; lastHudUpdateMs=time;
     const spectrum=frame?.spectrum || state.bands, energies=spectrum.energies01 || [];
+    const result = spectrum.measurement;
+    const unresolved = result?.unresolved;
+    let narrow = 0;
     for(let i=0;i<rows.length;i++) {
       const row=rows[i], e=clamp(energies[i]||0,0,1), dominant=i===spectrum.dominantIndex;
+      const subBin = unresolved?.[narrow] === i;
+      if (subBin) narrow++;
+      if (row.subBin !== subBin || row.edges !== definitionRef) {
+        row.subBin = subBin;
+        row.edges = definitionRef;
+        row.range.textContent = BandBank.formatBandRangeText(i) + (subBin ? " *" : "");
+      }
       const width=`${Math.round(e*100)}%`, color=rgb01ToCss(bandColor(i),.8);
       if (row.fill.style.width !== width) row.fill.style.width=width;
       // Native CSS serializes colors; retain only the last generated presentation.
@@ -115,7 +135,18 @@ function createAnalysisPanelUi({
       if (row.range.style.opacity !== rangeOpacity) row.range.style.opacity=rangeOpacity;
     }
     const index=clamp(Number.isInteger(spectrum.dominantIndex)?spectrum.dominantIndex:0,0,Math.max(0,rows.length-1));
-    const text=`Dominant [${index}] ${spectrum.dominantName||BAND_NAMES[index]||`Band ${index}`} — ${BandBank.formatBandRangeText(index)}`;
+    let text=`Dominant [${index}] ${spectrum.dominantName||BAND_NAMES[index]||`Band ${index}`} — ${BandBank.formatBandRangeText(index)}`;
+    if (frame?.engine === "pcm") {
+      if (!result) {
+        text = !frame.ready ? `PCM • ${frame.status}` :
+          spectrum.ageFrames != null ? "Spectrum stale" : "Waiting for a full FFT window";
+      } else if (!result.winners.length) text = "No dominant band";
+      else if (result.winners.length > 1) text = `Power tie • ${result.winners.length} bands • first [${index}]`;
+      else text += ` • ${result.channels.C.powers[index].toExponential(3)} PCM²`;
+      if (narrow) text += " • * narrower than one bin";
+      if (frame.status === "stale") text += ` • ${frame.ageFrames} frames old`;
+      if (frame.measurement?.missingFrames) text += ` • ${frame.measurement.missingFrames} frames missing`;
+    }
     if (!dominantBadge) {
       dominantBadge=document.createElement("span"); dominantBadge.className="dominantBadge";
       ui.bandDebug.textContent=""; ui.bandDebug.appendChild(dominantBadge);

@@ -17,7 +17,7 @@ try {
     }
     return route.fulfill({ path: import.meta.dirname + "/.." + pathname, contentType: "text/javascript" });
   });
-  await page.goto(origin);
+  await page.goto(origin + "?ap116Engine=legacy");
 
   const evidence = await page.evaluate(async () => {
     const { frames, sampleRateHz, stereoControls } = await import("/scripts/test-support/pcm-116.mjs");

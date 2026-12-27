@@ -106,7 +106,7 @@ const Renderer = (() => {
   function drawSpectralRing(analysisFrame) {
     const bands = runtime.settings.bands;
     const overlay = bands.overlay;
-    if (!overlay.enabled || !analysisFrame || !analysisFrame.ready) return;
+    if (!overlay.enabled || !analysisFrame?.ready || analysisFrame.spectrum.ready === false) return;
 
     const ctx = state.ctx;
     const n = bands.count;

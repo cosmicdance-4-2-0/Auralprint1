@@ -1,7 +1,9 @@
-// AP116 M2. The optional tap owns one graph edge. Playback, track lifetime,
-// recording and the legacy analyzers remain entirely under their usual owners.
+// AP116 M4. The analysis tap owns one graph edge. Playback, track lifetime
+// and recording remain entirely under their usual owners.
 import { deepFreeze } from "../core/utils.js";
 import { createLevelRun } from "./level-run.js";
+import { createSpectrumRun } from "./spectrum-run.js";
+import { createSpectrumKernel } from "./spectrum.js";
 import { installCapture, installLevelWorker } from "./level-pipeline.js";
 
 const processor = "ap116-pcm";
@@ -19,7 +21,7 @@ function register(context) {
 }
 
 function createWorker() {
-  const code = `(${installLevelWorker})(${createLevelRun});`;
+  const code = `(${installLevelWorker})(${createLevelRun}, ${createSpectrumRun}, ${createSpectrumKernel});`;
   const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
   try { return new Worker(url); }
   finally { URL.revokeObjectURL(url); }
@@ -40,16 +42,33 @@ function blocked({ context, media, track }) {
   return null;
 }
 
+export function packetCapacity(policy, rate) {
+  return Math.ceil(rate * policy.poolMs / (1000 * policy.packetFrames));
+}
+
 export function createLevelProbe(policy) {
-  const { packetFrames, poolSize } = policy;
+  const { packetFrames } = policy;
   let sourceNumber = 0, runNumber = 0;
-  let owner, active, latest;
+  let owner, active, latest, settings;
+  let lastSpectrum = null;
+
+  // Settings are resolved by the existing Scene owner. Compare values so
+  // applying unrelated edits cannot restart either sample clock.
+  function configure({ fftSize, smoothingTimeConstant }, lowHz, rate) {
+    const edges = [...lowHz, rate / 2];
+    if (settings && settings.fftSize === fftSize && settings.smoothingTimeConstant === smoothingTimeConstant &&
+        settings.edges.length === edges.length && edges.every((hz, i) => hz === settings.edges[i])) return;
+    lastSpectrum = null;
+    settings = { fftSize, smoothingTimeConstant, edges, referenceHz: policy.smoothingReferenceHz,
+      configRevision: (settings?.configRevision ?? -1) + 1 };
+  }
   let status = "idle";
 
   function withdraw(reason) {
     const run = active;
     active = null;
     latest = null;
+    lastSpectrum = null;
     status = reason;
     if (!run) return;
     if (run.node) {
@@ -72,12 +91,13 @@ export function createLevelProbe(policy) {
     const rate = context.sampleRate;
     const runId = String(++runNumber);
     const hopFrames = Math.round(rate * policy.hopMs / 1000);
+    const poolSize = packetCapacity(policy, rate);
     const profile = {
       runId, sourceId, tap: "pre-volume", sampleRateHz: rate, configRevision: 0,
       windowFrames: Math.round(rate * policy.windowMs / 1000), hopFrames,
     };
     const run = {
-      source, maxAgeFrames: poolSize * packetFrames + hopFrames,
+      source, poolFrames: poolSize * packetFrames, maxAgeFrames: poolSize * packetFrames + hopFrames,
       startedAt: Math.round(context.currentTime * rate),
     };
     active = run;
@@ -95,9 +115,17 @@ export function createLevelProbe(policy) {
       worker.onmessage = ({ data }) => {
         if (active !== run) return;
         if (data?.measurement?.profile?.runId !== runId) return fail("invalid-run");
-        latest = deepFreeze(data);
-        status = data.measurement.valid ? "ready" : data.measurement.reason;
-        try { worker.postMessage(null); } catch { fail("worker-error"); }
+        const { spectrum, ...levels } = data;
+        if (spectrum !== undefined) {
+          if (spectrum && spectrum.runId !== runId) return fail("invalid-run");
+          lastSpectrum = spectrum && spectrum.configRevision === settings?.configRevision ? spectrum : null;
+        }
+        latest = deepFreeze(levels);
+        status = levels.measurement.valid ? "ready" : levels.measurement.reason;
+        try {
+          worker.postMessage(run.sent === settings ? null : settings);
+          run.sent = settings;
+        } catch { fail("worker-error"); }
       };
       const node = run.node = new AudioWorkletNode(context, processor, {
         numberOfInputs: 1, numberOfOutputs: 0,
@@ -109,7 +137,8 @@ export function createLevelProbe(policy) {
       node.port.onmessageerror = () => fail("processor-error");
       const { port1, port2 } = new MessageChannel();
       node.port.postMessage(port1, [port1]);
-      worker.postMessage({ port: port2, profile, packetFrames, poolSize }, [port2]);
+      run.sent = settings;
+      worker.postMessage({ port: port2, profile, packetFrames, poolSize, settings }, [port2]);
       source.connect(node);
     } catch {
       fail("unavailable");
@@ -150,12 +179,16 @@ export function createLevelProbe(policy) {
     if (reason || !active) return { status: reason || status, measurement: null };
     const { context } = owner;
     const lastFrame = latest?.measurement.endFrame ?? active.startedAt;
-    const ageFrames = Math.max(0, Math.round(context.currentTime * context.sampleRate) - lastFrame);
+    const frame = Math.round(context.currentTime * context.sampleRate);
+    const ageFrames = Math.max(0, frame - lastFrame);
     // A stalled worker cannot certify its own trailing loss. Report unknown
     // coverage until a fresh observation arrives, never age a gap into silence.
     if (ageFrames > active.maxAgeFrames) return { status: "stale", ageFrames, measurement: null };
-    return { measurement: null, ...latest, status, ageFrames };
+    const spectrumAgeFrames = lastSpectrum && Math.max(0, frame - lastSpectrum.endFrame);
+    const spectrum = lastSpectrum && spectrumAgeFrames <= active.poolFrames + lastSpectrum.hopFrames
+      ? lastSpectrum : null;
+    return { measurement: null, ...latest, status, ageFrames, spectrum, spectrumAgeFrames };
   }
 
-  return { attach, withdraw, detach, read };
+  return { attach, withdraw, detach, configure, read };
 }

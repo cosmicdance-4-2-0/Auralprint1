@@ -1,4 +1,4 @@
-// AP116 M2. After npm run build, run node scripts/validate-116-levels.mjs.
+// AP116 M2/M4. After npm run build, run node scripts/validate-116-levels.mjs.
 // Exercise the real portable file offline and the hosted bundle on loopback.
 // No native capture prompts. The stall is injected into the test worker only.
 import assert from "node:assert/strict";
@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 import { installCapture } from "../src/js/audio/level-pipeline.js";
+import { packetCapacity } from "../src/js/audio/level-probe.js";
 import { CONFIG } from "../src/js/core/config.js";
 
 const root = resolve(import.meta.dirname, "..");
@@ -19,16 +20,17 @@ const browser = await chromium.launch({ executablePath: process.env.AP_CHROMIUM_
   args: ["--autoplay-policy=no-user-gesture-required", "--mute-audio"] });
 const report = { browser: browser.version(), editions: [], errors: [] };
 
-function wave(name, rate, values) {
+function wave(name, rate, values, floating = false, seconds = 20) {
   const channels = values.length;
-  const size = rate * 20 * channels * 2;
+  const bytes = floating ? 4 : 2;
+  const size = rate * seconds * channels * bytes;
   const b = Buffer.alloc(44 + size);
   b.write("RIFF"); b.writeUInt32LE(36 + size, 4); b.write("WAVEfmt ", 8); b.writeUInt32LE(16, 16);
-  b.writeUInt16LE(1, 20); b.writeUInt16LE(channels, 22); b.writeUInt32LE(rate, 24);
-  b.writeUInt32LE(rate * 2 * channels, 28); b.writeUInt16LE(2 * channels, 32);
-  b.writeUInt16LE(16, 34); b.write("data", 36); b.writeUInt32LE(size, 40);
-  values.forEach((v, i) => b.writeInt16LE(v, 44 + i * 2));
-  b.fill(b.subarray(44, 44 + channels * 2), 44);
+  b.writeUInt16LE(floating ? 3 : 1, 20); b.writeUInt16LE(channels, 22); b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate * bytes * channels, 28); b.writeUInt16LE(bytes * channels, 32);
+  b.writeUInt16LE(bytes * 8, 34); b.write("data", 36); b.writeUInt32LE(size, 40);
+  values.forEach((v, i) => floating ? b.writeFloatLE(v, 44 + i * bytes) : b.writeInt16LE(v, 44 + i * bytes));
+  b.fill(b.subarray(44, 44 + channels * bytes), 44);
   return { name, mimeType: "audio/wav", buffer: b };
 }
 
@@ -60,11 +62,11 @@ async function verifyShutdown(page) {
 }
 
 async function ready(page, oldId = null) {
-  await page.waitForFunction(old => {
+  const snapshot = await page.waitForFunction(old => {
     const v = window.ap116Levels;
-    return v.status === "ready" && v.measurement.profile.runId !== old && v.measurement.windows > 3;
+    return v.status === "ready" && v.measurement.profile.runId !== old && v.measurement.windows > 3 && v;
   }, oldId);
-  return page.evaluate(() => window.ap116Levels);
+  return snapshot.jsonValue();
 }
 
 async function exercise(url) {
@@ -81,6 +83,7 @@ async function exercise(url) {
       wave("stereo.wav", rate, [-16384, -8192]), wave("mono.wav", rate, [-4096]),
     ]);
     const initial = await ready(page);
+    const poolSize = packetCapacity(CONFIG.levelProbe, rate);
     const m = initial.measurement;
     assert.equal(m.profile.layout, "stereo");
     assert.equal(m.profile.sampleRateHz, rate);
@@ -107,9 +110,9 @@ async function exercise(url) {
       return { packets: v.packets, dropped: v.dropped, missing: v.measurement.missingFrames,
         highWater: v.highWater, ageMs: { median: q(0.5), p95: q(0.95), p99: q(0.99), max: q(1) } };
     }, m.profile.runId);
-    assert.ok(normal.packets > CONFIG.levelProbe.poolSize);
-    assert.equal(normal.dropped, 0);
-    assert.equal(normal.missing, 0);
+    assert.ok(normal.packets > poolSize);
+    assert.equal(normal.dropped, 0, label + " lost capture buffers " + JSON.stringify(normal));
+    assert.equal(normal.missing, 0, label + " lost PCM coverage " + JSON.stringify(normal));
     assert.equal(page.workers().length, 1);
 
     const before = await page.evaluate(() => +document.querySelector("#scrubberCanvas").getAttribute("aria-valuenow"));
@@ -118,6 +121,8 @@ async function exercise(url) {
       while (performance.now() < end) { /* deliberately withhold buffer returns */ }
     });
     await page.waitForFunction(() => window.ap116Levels.status === "stale" && window.ap116Levels.measurement === null);
+    await page.waitForFunction(t => window.ap116Levels.status === "stale" &&
+      +document.querySelector("#scrubberCanvas").getAttribute("aria-valuenow") > t, before);
     await stall;
     await page.waitForFunction(() => {
       const v = window.ap116Levels;
@@ -125,7 +130,7 @@ async function exercise(url) {
     });
     const recovered = await ready(page);
     assert.equal(recovered.measurement.profile.runId, m.profile.runId);
-    assert.equal(recovered.highWater, CONFIG.levelProbe.poolSize);
+    assert.equal(recovered.highWater, poolSize);
     assert.ok(recovered.measurement.startFrame >= recovered.measurement.firstGap.endFrame);
     await page.waitForFunction(t => +document.querySelector("#scrubberCanvas").getAttribute("aria-valuenow") > t, before);
     await button("chkMute");
@@ -290,7 +295,7 @@ async function fileRecorder() {
 // Render an identical post-gain control. Withhold every slot to exhaust the
 // actual processor, checking the samples it handed off as well as playback.
 async function compareOutput(page, code, options) {
-  return page.evaluate(async ({ code, packetFrames, poolSize }) => {
+  return page.evaluate(async ({ code, packetFrames, pools }) => {
     async function render(rate, slots) {
       const length = 65536;
       const ctx = new OfflineAudioContext(2, length, rate);
@@ -346,7 +351,7 @@ async function compareOutput(page, code, options) {
       return audio;
     }
     const results = [];
-    for (const rate of [44100, 48000, 96000]) {
+    for (const [rate, poolSize] of pools) {
       const control = await render(rate, 0);
       for (const slots of [2, poolSize]) {
         const tapped = await render(rate, slots);
@@ -360,7 +365,117 @@ async function compareOutput(page, code, options) {
       }
     }
     return results;
-  }, { code, ...options });
+  }, { code, ...options, pools: [44100, 48000, 96000].map(rate => [rate, packetCapacity(options, rate)]) });
+}
+
+// Source modules with native File playback at a fixed context rate. The
+// default must work with no query, no AnalyserNode and no visualizer polling.
+async function defaultEngine() {
+  const page = await open(hosted, false);
+  try {
+    await page.goto(hosted + "source");
+    await page.setContent('<input type="file" multiple>');
+    const rate = 48000;
+    const fixture = (name, values, floating) => wave(name, rate, values, floating, 6);
+    const pair = fixture("power.wav", [0, 0]);
+    const cycle = Buffer.alloc(8192 * 4);
+    for (let i = 0; i < 8192; i++) {
+      const phase = 2 * Math.PI * i / 8192;
+      const v = Math.round(32768 * (0.01 * Math.cos(phase * 48) + 0.5 * Math.cos(phase * 1720)));
+      cycle.writeInt16LE(v, 4 * i);
+      cycle.writeInt16LE(v, 4 * i + 2);
+    }
+    pair.buffer.fill(cycle, 44);
+    await page.setInputFiles("input", [pair, fixture("left.wav", [-16384, 0]),
+      fixture("right.wav", [0, -16384]), fixture("inverse.wav", [-0.5, 0.5], true),
+      fixture("mono.wav", [-8192]), fixture("opposed-pcm16.wav", [-16384, 16384])]);
+    report.defaultEngine = await page.evaluate(async rate => {
+      window.AudioContext = class extends AudioContext {
+        constructor() { super({ sampleRate: rate }); }
+        createAnalyser() { throw Error("Unexpected legacy analyzer"); }
+        createChannelSplitter() { throw Error("Unexpected legacy splitter"); }
+      };
+      const { AudioEngine } = await import("/src/js/audio/audio-engine.js");
+      const { preferences, resolveSettings } = await import("/src/js/core/preferences.js");
+      const { state } = await import("/src/js/core/state.js");
+      const { BandBankController } = await import("/src/js/audio/band-bank-controller.js");
+      const { createAnalysisFrame, updateAnalysisFrame } = await import("/src/js/audio/analysis-frame.js");
+      const { selectOrbAnalysis } = await import("/src/js/render/visualizer-runtime.js");
+      const frame = createAnalysisFrame();
+      const read = () => updateAnalysisFrame(frame, AudioEngine.sample(), state.bands);
+      const files = document.querySelector("input").files;
+      function expect(ok, reason) { if (!ok) throw Error(reason); }
+      async function settled(accept) {
+        const until = performance.now() + 5000;
+        do {
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          const f = read();
+          if (f.spectrum.ready && accept(f)) return f;
+        } while (performance.now() < until);
+        throw Error("No eligible window " + JSON.stringify(AudioEngine.readLevels()));
+      }
+      const near = (x, y) => Math.abs(x - y) < 1e-6;
+      try {
+        expect(await AudioEngine.loadFile(files[0]), "Cannot play pair");
+        await settled(f => f.spectrum.dominantIndex === 210);
+        const first = frame.measurement;
+        const result = frame.spectrum.measurement;
+        const p = result.channels.C.powers;
+        expect(frame.engine === "pcm" && result.runId === first.profile.runId, "Wrong analysis source");
+        expect(result.endFrame - result.startFrame === 8192 && p[210] > 2000 * p[41], "M0 pair misranked");
+        const drive = selectOrbAnalysis({ chanId: "C", bandIds: [41, 210] }, frame);
+        const e = frame.channels.C.bandEnergies01;
+        expect(drive.selectedDominantBandIndex === 210 && drive.energyOverride01 === (e[41] + e[210]) / 2,
+          "Orb target selection changed");
+        expect(frame.spectrum.energies01 === e, "Ring and global C diverged");
+        const pair = { winner: frame.spectrum.dominantIndex, lowPower: p[41], highPower: p[210] };
+        preferences.visuals.particleColor = "#123456";
+        resolveSettings();
+        AudioEngine.applyAnalyserSettingsLive();
+        expect(read().spectrum.measurement === result, "A color edit reset the spectrum");
+
+        preferences.bands.distributionMode = "linear";
+        resolveSettings();
+        BandBankController.syncFromSettings();
+        BandBankController.rebuildNow();
+        AudioEngine.applyAnalyserSettingsLive();
+        expect(!read().spectrum.ready && frame.ready, "Old projection survived or level history was lost");
+        await settled(f => f.spectrum.measurement.configRevision === result.configRevision + 1);
+        const edited = frame.spectrum.measurement;
+        expect((edited.endFrame - result.endFrame) % result.hopFrames === 0, "Edge edit changed hop phase");
+
+        preferences.audio.fftSize = 2048;
+        resolveSettings();
+        AudioEngine.applyAnalyserSettingsLive();
+        expect(!read().spectrum.ready && frame.ready, "FFT resize retained old spectral data");
+        await settled(f => f.spectrum.measurement.fftSize === 2048);
+        expect(frame.measurement.profile.runId === first.profile.runId && frame.measurement.windows > first.windows,
+          "Settings restarted valid levels");
+        const centers = [];
+        for (let i = 1; i < files.length; i++) {
+          expect(await AudioEngine.loadFile(files[i]), "File replacement failed");
+          await settled(f => i === 5 ? f.measurement.correlationLR === -1 && f.channels.L.rms === 0.5 :
+            f.channels.C.rms === (i === 3 ? 0 : 0.25));
+          const { L, R, C } = frame.channels;
+          if (i < 3) {
+            expect(!frame.monoLike && frame.measurement.correlationLR === null, "Hard pan classified as mono");
+            expect(near((i === 1 ? L : R).rms, 0.5) && (i === 1 ? R : L).rms === 0, "Channel routing");
+          }
+          if (i === 3) expect(frame.spectrum.dominantIndex === null && frame.measurement.correlationLR === -1,
+            "Cancellation manufactured a winner");
+          if (i === 4) expect(frame.layout === "mono" && frame.measurement.L === null &&
+            L.waveform === C.waveform && R.rms === C.rms, "Mono mirror mislabeled");
+          // Browsers can normalize opposite signed PCM16 codes unequally.
+          // For constant opposite levels the residue is half the imbalance.
+          if (i === 5) expect(Math.abs(C.rms - Math.abs(L.rms - R.rms) / 2) < 1e-11,
+            "The mid must retain actual decoder asymmetry");
+          centers.push(C.rms);
+        }
+        return { pair, centers };
+      } finally { AudioEngine.unload(); }
+    }, rate);
+    await verifyShutdown(page);
+  } finally { await page.close(); }
 }
 
 async function unavailable() {
@@ -372,6 +487,9 @@ async function unavailable() {
     const advancing = () => page.waitForFunction(() => +document.querySelector("#scrubberCanvas").getAttribute("aria-valuenow") > 0.2);
     await advancing();
     assert.equal(await page.evaluate(() => "ap116Levels" in window), false);
+    await page.waitForFunction(() => document.querySelector("#bandMeta").textContent.includes("PCM • ready"));
+    assert.equal(page.workers().length, 1);
+    await page.evaluate(() => document.querySelector("#btnClearQueue").click());
     await verifyShutdown(page);
     await page.addInitScript(() => { window.Worker = class { constructor() { throw Error("Worker denied"); } }; });
     await page.goto(portable + flag);
@@ -380,12 +498,27 @@ async function unavailable() {
     await advancing();
     assert.equal(await page.evaluate(() => window.ap116Levels.measurement), null);
     report.playbackWithoutWorker = true;
+
+    // A context with no worklet at graph creation has a visible compatibility
+    // path. Denied worker creation above must never select it mid-session.
+    await page.addInitScript(() => {
+      Object.defineProperty(AudioContext.prototype, "audioWorklet", { get: () => undefined });
+    });
+    await page.reload();
+    await page.setInputFiles("#fileInput", audio);
+    await advancing();
+    await page.waitForFunction(() => document.querySelector("#bandMeta").textContent
+      .includes("AudioWorklet unavailable • Legacy analysis (deprecated)"));
+    assert.equal(await page.evaluate(() => window.ap116Levels.status), "legacy");
+    assert.equal(page.workers().length, 0);
+    report.noWorkletCompatibility = true;
   } finally {
     await page.close();
   }
 }
 
 try {
+  await defaultEngine();
   await fileRecorder();
   await sourceOwnership();
   await unavailable();

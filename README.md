@@ -4,7 +4,7 @@ Offline-capable audio analysis, playback, visualization, and recording. Spectral
 
 **Current public release:** Release 5 / Build 116 (`v0.1.16`), preset schema 16. [Canonical portable HTML](docs/Canon/0.1.16/auralprint_0.1.16.html); [acceptance and platform qualifications](ROADMAP.md#build-116-simulation-world-camera-and-projection).
 
-**Current source checkout:** Build 116 / Release 5, promoted from owner-accepted RC #2 ([PR #103](https://github.com/cosmicdance-4-2-0/Auralprint1/pull/103)); only release identity, the archived artifact and release documentation differ. Build 116 adds world/Camera separation, authored Scene views, compact sharing, optional File Queue clearing and Trace fading. Build 117 optimization research is not part of Release 5.
+**Math overhaul branch** builds from the immutable Build 116 base. New local builds use [sample-clocked PCM analysis](#sample-clocked-pcm-analysis) by default. The old analyzer is deprecated. Existing Scene files and links retain their configuration. Their visual response can change on this branch. The archived HTML and public release have their original behavior.
 
 - [ROADMAP](ROADMAP.md): current scope, future builds, acceptance gates and deferrals.
 - [AGENTS](AGENTS.md): binding architecture and development contracts.
@@ -42,16 +42,22 @@ Build outputs:
 
 The portable file is designed to run without adjacent assets. Direct local-file usage has owner-reported browser coverage, but fully network-disabled operation remains an open acceptance check. Hosted packaging does not provide a service worker or offline caching. When preparing a new release, replace the version-specific OG artwork and update the `image`/`image_alt` entries in the hosted-site configuration; the assembler updates the HTML automatically.
 
-### Experimental level probe on the math overhaul branch
+### Sample-clocked PCM analysis
 
-Open either newly built edition with `?ap116Levels=1` before any URL fragment. Play a File or use Mic or Stream, then evaluate `window.ap116Levels` in the browser console for a fresh snapshot. This opt-in leaves the existing analyzers in charge of the visuals. Ordinary launches create no probe worker. The flag is outside Scene presets, but a copied URL can retain it. Remove it before sharing an ordinary link.
+File, Mic and Stream use the same pre-volume tap. A zero-output AudioWorklet passes complete 512-frame packets directly to one worker. The Orbs, Spectral Ring and Analysis panel read its latest view. No URL switch is required. Playback volume and mute remain separate from analysis. The File recorder still follows playback gain.
 
-The probe measures the source before playback gain. Its trial windows span 20 ms with a 10 ms hop, rounded to AudioContext frames. Use `measurement` only when `measurement?.valid` is true. Its interval runs from `startFrame` inclusive to `endFrame` exclusive on the context clock. Coverage begins when capture has buffers. A seek, pause or source change ends the run and discards any partial packet.
+- **Levels** use a 20 ms rectangular window every 10 ms at the actual AudioContext rate. Stereo Center is always `(L + R) / 2`. Opposite samples cancel and a hard pan contributes half its amplitude to Center. Confirmed mono supplies Center and mirrors it for L/R visuals. Signed correlation is unavailable with a silent side or a single input plane.
+- **Spectrum** uses the selected FFT size, a periodic Blackman window and a quarter-window hop. At 48 kHz the default 8,192 samples need 170.67 ms with a 42.67 ms hop. Full-channel Orbs can respond while the first spectrum fills. The Ring waits for complete spectral support.
+- **Band Inspector** ranks Center by instantaneous integrated power in PCM². The worker normalizes one-sided density by sample rate and window energy, then divides each bin's power across overlapping Hz intervals. DC and Nyquist keep their full power. An asterisk marks bands narrower than one bin. Adjacent bands can share unresolved energy. Silence has no winner and equal maxima are reported as a tie.
+- **Visual response** uses RMS times the existing RMS gain for empty targets. Targeted Orbs average their selected channel's displayed values. The Ring and table use Center. Each band displays the square root of its power with unity gain and a final clamp to [0, 1]. The smoothing control retains a fraction of the preceding visual amplitude per nominal 60 Hz tick. A hop of `h` samples retains `smoothingTimeConstant ** (60 * h / sampleRateHz)`. Rendering speed does not advance it. Smoothing never changes measured power or dominance. Existing preset schemas, frequency edges, IDs and palette choices are unchanged.
 
-- `ageFrames` measures lag from the end of the latest observation, or from startup while waiting. After eight 512-frame packets plus one hop, the snapshot reports `stale` and withholds levels. Check `status` for inactivity or unavailable capture.
-- `packets` counts consumed packets and `highWater` counts the most slots in use at a send. `dropped` counts frames skipped for lack of a free slot. A subsequent packet exposes the gap in `measurement.missingFrames`. Loss at the end of a run can remain unknown.
+The engine reserves at least 160 ms of PCM in complete packets. Capture begins when buffer ownership arrives. An overrun drops analysis input and resets overlap. A valid window must lie entirely after the gap. If the latest observation exceeds one pool plus its hop, its values are withheld. Playback continues. A seek, pause, source change or interruption ends the run. Incomplete tails are discarded. Trailing loss can remain unknown without a later packet.
 
-After building, run `node scripts/validate-116-levels.mjs` with Chromium installed as above. It checks the offline portable file and hosted bundle, forces a worker stall, compares tapped and untapped renders, and exercises source and recorder ownership with synthetic tracks. Native permissions and physical audio timing still need device tests.
+**Deprecated compatibility path.** Use `?ap116Engine=legacy` before any fragment to compare the former AnalyserNode response. Contexts with no AudioWorklet also use this labeled compatibility path. Neither path runs alongside the other. A stalled worker, blocked module or processing error reports the interruption without substituting legacy scores. Reload without the flag to return to the default. The flag is outside Scene presets, but copied URLs can retain the query.
+
+**Developer checks.** The optional `?ap116Levels=1` exposes read-only level data and copied spectral metadata through `window.ap116Levels`. Inspect `status`, `measurement.valid`, `ageFrames`, `spectrumAgeFrames` and the two separate half-open context-frame intervals. `dropped` counts pool loss and `measurement.missingFrames` includes all detected holes. `highWater` is the maximum number of slots in use at send time. This switch controls diagnostics only.
+
+After building, run `node scripts/validate-116-levels.mjs` for default routing, the two-tone counterexample, channel and recorder ownership, forced stalls and offline control renders. Run `node scripts/validate-stream-stereo.cjs` to check stereo routing. Use `node scripts/validate-116-math.mjs` and `node scripts/validate-stream-stereo.cjs --engine=legacy` to replay the deprecated behavior. Keep native permissions and physical audio timing in the device acceptance matrix.
 
 ## Sharing in Build 116
 

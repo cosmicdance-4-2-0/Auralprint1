@@ -17,7 +17,8 @@ function selectOrbAnalysis(orb, analysisFrame) {
   if (!bandIds.length) return { band: sourceBand, energyOverride01: null, selectedDominantBandIndex: null };
 
   const energies = sourceBand && sourceBand.bandEnergies01;
-  if (!energies || !Number.isInteger(energies.length) || energies.length <= 0) {
+  if ((analysisFrame?.engine === "pcm" && !analysisFrame.spectrum?.ready) ||
+      !energies || !Number.isInteger(energies.length) || energies.length <= 0) {
     return { band: sourceBand, energyOverride01: 0, selectedDominantBandIndex: null };
   }
   // Authored indices remain canonical; this consumer uses only the current
@@ -28,14 +29,19 @@ function selectOrbAnalysis(orb, analysisFrame) {
   let sum = 0;
   let count = 0;
   let selectedDominantBandIndex = null;
-  let strongestEnergy = -Infinity;
+  // Keep the established average of display values for motion. Compare
+  // raw powers for local dominance, before smoothing and saturation.
+  const measured = analysisFrame?.spectrum?.measurement?.channels;
+  const powers = (measured?.[channel] ?? measured?.C)?.powers;
+  let strongestEnergy = powers ? 0 : -Infinity;
   for (const idx of bandIds) {
     if (!Number.isInteger(idx) || idx < 0 || idx >= activeCount) continue;
     const energy = Number.isFinite(energies[idx]) ? clamp(energies[idx], 0, 1) : 0;
     sum += energy;
     count += 1;
-    if (energy > strongestEnergy) {
-      strongestEnergy = energy;
+    const score = powers ? powers[idx] : energy;
+    if (score > strongestEnergy) {
+      strongestEnergy = score;
       selectedDominantBandIndex = idx;
     }
   }

@@ -7,6 +7,8 @@ import { BandBank } from "../audio/band-bank.js";
    ========================================================================== */
 const ColorPolicy = (() => {
   function bandRgb01(index, extraHueOffsetDeg = 0) {
+    // Silence and interrupted coverage have no winning band.
+    if (index === null) return hexToRgb01(runtime.settings.visuals.particleColor);
     // Scene's shared band palette is consumed by Orbs, Spectral Ring, and the
     // Analysis HUD. extraHueOffsetDeg is an Orb-local addition when supplied.
     const s = runtime.settings;

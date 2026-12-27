@@ -45,6 +45,11 @@ function updateChannelView(target, source, bandChannel) {
 function updateAnalysisFrame(frame, audioSample, bandState) {
   const ready = !!(audioSample && audioSample.ready);
   frame.ready = ready;
+  frame.engine = audioSample?.engine;
+  frame.status = audioSample?.status;
+  frame.measurement = audioSample?.measurement ?? null;
+  frame.ageFrames = audioSample?.ageFrames;
+  frame.layout = frame.measurement?.profile.layout ?? null;
   frame.monoLike = ready ? !!audioSample.monoLike : true;
 
   const sampledChannels = ready && audioSample.bands ? audioSample.bands : null;
@@ -58,7 +63,11 @@ function updateAnalysisFrame(frame, audioSample, bandState) {
   spectrum.energies01 = frame.channels.C.bandEnergies01 || source.energies01 || null;
   spectrum.lowHz = source.lowHz || null;
   spectrum.highHz = source.highHz || null;
-  spectrum.dominantIndex = Number.isInteger(source.dominantIndex) ? source.dominantIndex : 0;
+  spectrum.measurement = audioSample?.spectrum ?? null;
+  spectrum.ageFrames = audioSample?.spectrumAgeFrames;
+  spectrum.ready = ready && (frame.engine !== "pcm" || !!spectrum.measurement);
+  spectrum.dominantIndex = frame.engine === "pcm" ? spectrum.measurement?.winners[0] ?? null :
+    (Number.isInteger(source.dominantIndex) ? source.dominantIndex : 0);
   spectrum.dominantName = typeof source.dominantName === "string" ? source.dominantName : "";
   spectrum.metadata.sampleRateHz = Number.isFinite(metadata.sampleRateHz) ? metadata.sampleRateHz : null;
   spectrum.metadata.nyquistHz = Number.isFinite(metadata.nyquistHz) ? metadata.nyquistHz : null;

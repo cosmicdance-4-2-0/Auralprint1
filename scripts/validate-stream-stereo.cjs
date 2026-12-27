@@ -1,6 +1,7 @@
 // Optional real-browser diagnostic. Requires Playwright and Chromium; it is not
 // part of npm test or the app build. Run after npm run build:
 // node scripts/validate-stream-stereo.cjs --report=/path/to/report.json
+// Use --engine=legacy for the deprecated adaptive-C/AnalyserNode control.
 // Add --generator=/path/to/generator.html to try native capture of that tab.
 // Add --chromium=/path/to/browser to override Playwright's browser resolution.
 let chromium;
@@ -19,6 +20,46 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const option = name => process.argv.find(arg => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
+
+const engine = option('engine') ?? 'pcm';
+assert.ok(['pcm', 'legacy'].includes(engine), 'Expected --engine=pcm or --engine=legacy');
+
+// The default measures integrated power. Report the winning interval midpoint
+// as a frequency estimate. The legacy control reads native dB bins directly.
+function installReader(expected) {
+  // Keep the original settling interval after each routing change. A current
+  // level alone does not establish that a complete spectrum is available.
+  window.settledSample = async audio => {
+    let sample;
+    for (let i = 0; i <= 100; i++) {
+      sample = audio.sample();
+      if (i >= 35 && (expected === 'legacy' || (sample.ready && sample.spectrum))) return sample;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw Error('No complete spectrum after settling: ' + sample.status);
+  };
+  window.readStereo = (sample, bank) => {
+    if (sample.engine !== expected || !sample.ready) throw Error('Unexpected analysis ' + sample.status);
+    function read(id) {
+      const band = sample.bands[id];
+      const rms = band.rms;
+      if (expected === 'pcm') {
+        const { channels, sampleRateHz } = sample.spectrum;
+        const { powers } = channels[id] ?? channels.C;
+        const peak = powers.indexOf(Math.max(...powers));
+        const peakHz = powers[peak] ? (bank.lowHz[peak] + Math.min(sampleRateHz / 2, bank.highHz[peak])) / 2 : null;
+        const db = hz => 10 * Math.log10(powers[bank.highHz.findIndex(edge => hz < edge)]);
+        return { rms, peakHz, db440: db(440), db880: db(880) };
+      }
+      const rate = band.analyser.context.sampleRate;
+      let peak = 0;
+      for (let i = 1; i < band.freqDb.length; i++) if (band.freqDb[i] > band.freqDb[peak]) peak = i;
+      const at = hz => band.freqDb[Math.round(hz * band.analyser.fftSize / rate)];
+      return { rms, peakHz: peak * rate / band.analyser.fftSize, db440: at(440), db880: at(880) };
+    }
+    return { monoLike: sample.monoLike, correlation: sample.debug.corrLR, L: read('L'), R: read('R'), C: read('C') };
+  };
+}
 
 (async () => {
   const server = http.createServer((req, res) => {
@@ -40,7 +81,9 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
     const page = await browser.newPage();
     const pageErrors = [];
     page.on('pageerror', err => pageErrors.push(err.message));
-    await page.goto(origin);
+    const query = engine === 'legacy' ? '?ap116Engine=legacy' : '';
+    await page.addInitScript(installReader, engine);
+    await page.goto(origin + query);
     const graph = await page.evaluate(async () => {
       const { resolveSettings } = await import('/src/js/core/preferences.js'); resolveSettings();
       const { AudioEngine } = await import('/src/js/audio/audio-engine.js');
@@ -61,29 +104,20 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
       gainL.gain.value = gainR.gain.value = 0.2;
       left.connect(gainL); right.connect(gainR); gainL.connect(merger, 0, 0); gainR.connect(merger, 0, 1);
       left.start(); right.start();
-      const settle = async () => { for (let i = 0; i < 35; i++) { AudioEngine.sample(); await new Promise(resolve => setTimeout(resolve, 20)); } };
-      const measure = () => {
-        const s = AudioEngine.sample();
-        const read = band => {
-          let peak = 0;
-          for (let i = 1; i < band.freqDb.length; i++) if (band.freqDb[i] > band.freqDb[peak]) peak = i;
-          const at = hz => band.freqDb[Math.round(hz * band.analyser.fftSize / ctx.sampleRate)];
-          return { rms: band.rms, peakHz: peak * ctx.sampleRate / band.analyser.fftSize, db440: at(440), db880: at(880) };
-        };
-        return { monoLike: s.monoLike, correlation: s.debug.corrLR, L: read(s.bands.L), R: read(s.bands.R), C: read(s.bands.C) };
-      };
-      await AudioEngine.attachMediaStreamSource(destination.stream, { monitorOutput: false }); await settle();
-      const stereo = { settings: destination.stream.getAudioTracks()[0].getSettings(), ...measure() };
-      gainR.gain.value = 0; await settle(); const leftOnly = measure();
-      gainL.gain.value = 0; gainR.gain.value = 0.2; await settle(); const rightOnly = measure();
+      const { state } = await import('/src/js/core/state.js');
+      const measure = async () => window.readStereo(await window.settledSample(AudioEngine), state.bands);
+      await AudioEngine.attachMediaStreamSource(destination.stream, { monitorOutput: false });
+      const stereo = { settings: destination.stream.getAudioTracks()[0].getSettings(), ...await measure() };
+      gainR.gain.value = 0; const leftOnly = await measure();
+      gainL.gain.value = 0; gainR.gain.value = 0.2; const rightOnly = await measure();
       gainL.gain.value = 0.2; gainR.disconnect(merger); gainL.connect(merger, 0, 1);
-      await settle(); const dualMono = { settings: destination.stream.getAudioTracks()[0].getSettings(), ...measure() };
+      const dualMono = { settings: destination.stream.getAudioTracks()[0].getSettings(), ...await measure() };
       AudioEngine.unload();
       const monoDestination = ctx.createMediaStreamDestination();
       monoDestination.channelCount = 1; monoDestination.channelCountMode = 'explicit'; monoDestination.channelInterpretation = 'discrete';
       gainL.connect(monoDestination); await new Promise(resolve => setTimeout(resolve, 200));
-      await AudioEngine.attachMediaStreamSource(monoDestination.stream, { monitorOutput: false }); await settle();
-      const monoTrackObservation = { settings: monoDestination.stream.getAudioTracks()[0].getSettings(), ...measure() };
+      await AudioEngine.attachMediaStreamSource(monoDestination.stream, { monitorOutput: false });
+      const monoTrackObservation = { settings: monoDestination.stream.getAudioTracks()[0].getSettings(), ...await measure() };
       monoTrackObservation.rightSilent = monoTrackObservation.R.rms < 1e-6;
       AudioEngine.unload();
       // Same frequencies and amplitude through an actual stereo WAV media element.
@@ -99,7 +133,7 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
         view.setInt16(46 + i * 4, Math.round(0.2 * 32767 * Math.sin(2 * Math.PI * 880 * i / rate)), true);
       }
       if (!await AudioEngine.loadFile(new File([wav], 'stereo-440-880.wav', { type: 'audio/wav' }))) throw new Error('WAV playback failed');
-      await settle(); const file = measure();
+      const file = await measure();
       AudioEngine.unload(); left.stop(); right.stop();
       destination.stream.getTracks().forEach(track => track.stop()); monoDestination.stream.getTracks().forEach(track => track.stop());
       await ctx.close(); AudioContext.prototype.createChannelSplitter = original;
@@ -108,22 +142,26 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
     const checkStereo = s => {
       assert.equal(s.monoLike, false);
       assert.ok(Math.abs(s.L.peakHz - 440) < 30); assert.ok(Math.abs(s.R.peakHz - 880) < 30);
-      assert.ok(s.L.db440 - s.L.db880 > 30); assert.ok(s.R.db880 - s.R.db440 > 30);
+      assert.ok(s.L.db440 - s.L.db880 > 30, 'Left separation (dB): ' + (s.L.db440 - s.L.db880));
+      assert.ok(s.R.db880 - s.R.db440 > 30, 'Right separation (dB): ' + (s.R.db880 - s.R.db440));
       assert.ok(Math.abs((s.C.db440 - s.L.db440) + 6.02) < 1);
       assert.ok(Math.abs((s.C.db880 - s.R.db880) + 6.02) < 1);
     };
     checkStereo(graph.stereo); checkStereo(graph.file);
     assert.equal(graph.stereo.settings.channelCount, 2);
     for (const [s, active, silent] of [[graph.leftOnly, 'L', 'R'], [graph.rightOnly, 'R', 'L']]) {
-      assert.equal(s.monoLike, true); assert.ok(s[silent].rms < 1e-6);
-      assert.ok(Math.abs(s.C.rms / s[active].rms - 1) < 0.08);
+      assert.equal(s.monoLike, engine === 'legacy'); assert.ok(s[silent].rms < 1e-6);
+      if (engine === 'pcm') assert.equal(s.correlation, null);
+      assert.ok(Math.abs(s.C.rms / s[active].rms - (engine === 'legacy' ? 1 : 0.5)) < 0.08);
     }
     assert.equal(graph.dualMono.settings.channelCount, 2); assert.equal(graph.dualMono.monoLike, true);
+    if (engine === 'pcm') assert.deepEqual(graph.splitters, []);
+    else assert.ok(graph.splitters.length > 0);
     for (const s of graph.splitters) assert.deepEqual(s, { numberOfOutputs: 2, channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
 
     const builtPage = await browser.newPage();
     builtPage.on('pageerror', err => pageErrors.push(err.message));
-    await builtPage.goto(`${origin}/dist/auralprint_${version.slice(1)}.html`);
+    await builtPage.goto(`${origin}/dist/auralprint_${version.slice(1)}.html` + (query || '?ap116Levels=1'));
     const builtArtifact = { acquisitionStubbed: true, sessions: [] };
     for (const mode of ['stereo', 'dual-mono', 'mono', 'unknown']) {
       await builtPage.evaluate(async mode => {
@@ -143,23 +181,48 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
       await builtPage.waitForFunction(() => document.querySelector('#audioStatus').textContent.startsWith('Stream live:'));
       await builtPage.waitForTimeout(1000);
       const status = await builtPage.locator('#audioStatus').textContent();
+      const tap = await builtPage.evaluate(() => window.ap116Levels?.measurement);
       if (mode === 'unknown') assert.doesNotMatch(status, /Capture:/);
       else assert.match(status, mode === 'mono' ? /Capture: mono \(1ch\)/ : /Capture: 2ch/);
-      assert.match(status, mode === 'mono' || mode === 'dual-mono' ? /Bands: mono-ish/ : /Bands: stereo/);
+      if (engine === 'legacy') {
+        assert.match(status, /legacy analysis .*deprecated/);
+        assert.match(status, mode === 'mono' || mode === 'dual-mono' ? /Bands: mono-ish/ : /Bands: stereo/);
+      } else {
+        assert.doesNotMatch(status, /legacy/);
+        assert.ok(tap?.valid);
+        // A single-track capture can reach the context as two equal planes.
+        // Inspect the observed layout independently of getSettings().
+        if (tap.profile.layout === 'mono') {
+          assert.equal(mode, 'mono');
+          assert.equal(tap.L, null); assert.equal(tap.R, null); assert.equal(tap.correlationLR, null);
+          assert.match(status, /Bands: mono \(L\/R mirrored\)/);
+        } else {
+          assert.equal(tap.profile.layout, 'stereo');
+          if (mode === 'mono' || mode === 'dual-mono') {
+            assert.ok(tap.L.rms > 0 && tap.L.rms === tap.R.rms && tap.correlationLR === 1);
+            assert.match(status, /Bands: stereo \(L≈R\)/);
+          } else {
+            assert.ok(Math.abs(tap.correlationLR) < 0.1);
+            assert.match(status, /Bands: stereo$/);
+          }
+        }
+      }
       const request = await builtPage.evaluate(() => window.diagnosticRequest);
       assert.deepEqual(request, { video: true, audio: { channelCount: { ideal: 2 }, echoCancellation: { ideal: false }, noiseSuppression: { ideal: false }, autoGainControl: { ideal: false } } });
-      builtArtifact.sessions.push({ mode, status, request });
+      builtArtifact.sessions.push({ mode, status, request, tapLayout: tap?.profile.layout });
       await builtPage.locator('#btnSourceFile').click();
       await builtPage.waitForFunction(() => !document.querySelector('#audioStatus').textContent.includes('Capture:'));
       await builtPage.evaluate(async () => { const s = window.diagnosticSource; s.left.stop(); s.right.stop(); await s.ctx.close(); });
     }
-    const result = { version, browser: await browser.version(), graph, builtArtifact, nativeDisplay: { attempted: false }, pageErrors };
+    const result = { version, engine, browser: await browser.version(), graph, builtArtifact, nativeDisplay: { attempted: false }, pageErrors };
     if (option('generator')) {
       const source = await browser.newPage();
       await source.route('**/generator.html', route => route.fulfill({ contentType: 'text/html', body: fs.readFileSync(option('generator'), 'utf8') }));
       await source.goto(`${origin}/generator.html`); await source.locator('#toggle').click();
       await source.waitForFunction(() => document.querySelector('#status').textContent.startsWith('Playing'));
-      const capture = await browser.newPage(); await capture.goto(origin);
+      const capture = await browser.newPage();
+      await capture.addInitScript(installReader, engine);
+      await capture.goto(origin + query);
       await capture.evaluate(() => {
         const button = document.createElement('button'); button.id = 'capture'; button.textContent = 'Capture generator'; document.body.append(button);
         button.onclick = async () => {
@@ -173,16 +236,8 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
             window.nativeResult = { attempted: true, activation, streamMeta: { ...state.source.streamMeta },
               trackSettings: stream ? stream.getAudioTracks().map(track => track.getSettings()) : [] };
             if (stream) {
-              for (let i = 0; i < 35; i++) { AudioEngine.sample(); await new Promise(resolve => setTimeout(resolve, 20)); }
-              const sample = AudioEngine.sample();
-              const read = band => {
-                const rate = band.analyser.context.sampleRate;
-                let peak = 0;
-                for (let i = 1; i < band.freqDb.length; i++) if (band.freqDb[i] > band.freqDb[peak]) peak = i;
-                const at = hz => band.freqDb[Math.round(hz * band.analyser.fftSize / rate)];
-                return { rms: band.rms, peakHz: peak * rate / band.analyser.fftSize, db440: at(440), db880: at(880) };
-              };
-              window.nativeResult.analysis = { monoLike: sample.monoLike, L: read(sample.bands.L), R: read(sample.bands.R), C: read(sample.bands.C) };
+              const sample = await window.settledSample(AudioEngine);
+              window.nativeResult.analysis = window.readStereo(sample, state.bands);
               window.nativeResult.preservesStereo = state.source.streamMeta.audioChannelCount === 2 && !sample.monoLike
                 && Math.abs(window.nativeResult.analysis.L.peakHz - 440) < 30 && Math.abs(window.nativeResult.analysis.R.peakHz - 880) < 30;
               await InputSourceManager.teardownActiveSource();

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { createLevelProbe } from "../src/js/audio/level-probe.js";
+import { createLevelProbe, packetCapacity } from "../src/js/audio/level-probe.js";
 import { CONFIG } from "../src/js/core/config.js";
 
 // Control registration and callback order, including already dispatched work
@@ -23,10 +23,11 @@ function host(t) {
   globalThis.Worker = class {
     constructor() { workers.push(this); }
     postMessage(data) {
-      if (data) {
+      if (data?.port) {
+        this.settings = data.settings;
         this.profile = data.profile;
         data.port.close();
-      }
+      } else if (data) this.settings = data;
     }
     terminate() { this.stopped = true; }
     deliver() {
@@ -123,4 +124,50 @@ test("M2: a denied module leaves the source alone with an explicit unavailable r
   await assert.rejects(h.modules.promise);
   assert.equal(h.probe.read().status, "unavailable");
   assert.equal(h.connected.length + h.workers.length + h.removed.length, 0);
+});
+
+test("M4: edits fence old spectra without interrupting levels or reconfiguring on unrelated edits", async t => {
+  const h = host(t);
+  const { audio } = CONFIG.defaults;
+  const edges = [0, 20, 22000];
+  h.probe.configure(audio, edges, h.context.sampleRate);
+  h.modules.resolve();
+  h.attach();
+  await h.modules.promise;
+  const worker = h.workers[0];
+  const profile = worker.profile;
+  const post = (revision, endFrame = 960) => worker.onmessage({ data: {
+    measurement: { profile, valid: true, endFrame },
+    spectrum: { runId: profile.runId, configRevision: revision, endFrame: 960, hopFrames: 64 },
+  } });
+  h.context.currentTime = 0.02;
+  post(0);
+  const first = h.probe.read().spectrum;
+  assert.equal(first.configRevision, 0);
+  h.probe.configure({ ...audio, volume: 0 }, [...edges], h.context.sampleRate);
+  assert.equal(h.probe.read().spectrum, first);
+  h.probe.configure(audio, [0, 21, 22000], h.context.sampleRate);
+  h.probe.configure({ ...audio, fftSize: 256 }, [0, 22, 22000], h.context.sampleRate);
+  assert.equal(h.probe.read().spectrum, null);
+  assert.equal(h.probe.read().measurement.profile, profile);
+  post(0);
+  assert.equal(worker.settings.configRevision, 2);
+  assert.deepEqual(worker.settings.edges, [0, 22, 22000, 24000]);
+  assert.equal(h.probe.read().spectrum, null);
+  post(2);
+  assert.equal(h.probe.read().spectrum.configRevision, 2);
+  h.context.currentTime = 1;
+  post(2, 48000);
+  assert.equal(h.probe.read().status, "ready");
+  assert.equal(h.probe.read().spectrum, null);
+  assert.equal(h.workers.length, 1);
+});
+
+test("M4: packet capacity covers the time budget within one whole packet", () => {
+  const policy = CONFIG.levelProbe;
+  for (const rate of [32000, 44100, 48000, 96000]) {
+    const frames = packetCapacity(policy, rate) * policy.packetFrames;
+    const requested = rate * policy.poolMs / 1000;
+    assert.ok(frames >= requested && frames - requested < policy.packetFrames);
+  }
 });

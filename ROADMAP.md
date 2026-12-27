@@ -4,6 +4,12 @@ Updated: October 31, 2026. **Current public release: owner-approved Release 5 / 
 
 This document owns the plan, milestone acceptance and deferrals. [README](README.md) owns current capabilities, user instructions and [developer verification](README.md#developer-bootstrap); [AGENTS](AGENTS.md) owns engineering policy. The [Build 115](docs/development/build-115.md) and [Build 116](docs/development/build-116.md) worklogs own completed stages, corrective history and evidence. [Release comparisons](docs/development/build-115-release-delta.md) distinguish public Build 113 from internal Build 114.
 
+## Build 116 math overhaul branch
+
+The owner requested the sample-clocked engine as the branch default after M2. M3 adds calibrated spectra and a power-conserving partition for the existing band edges. M4 supplies the visual response through the existing AnalysisFrame. This branch supersedes the legacy overlap rule for measured power only. The historical release and its compatibility tests retain AUD-004. Schema 16, numeric band IDs, selection rules and Build 118 table expansion remain separate. See [behavior and comparison switches](README.md#sample-clocked-pcm-analysis).
+
+The read-driven analyzer is deprecated. Keep it available for rollback through M5. Before removal, compare representative saved Scenes, cost and playback/recording continuity on desktop and constrained hardware, exercise native File/Mic/Stream and unsupported contexts, and resolve the compatibility policy with the owner. This branch carries no release or deployment approval.
+
 <a id="build-115n-acceptance-gates"></a>
 
 ## Build 115 release acceptance and qualifications

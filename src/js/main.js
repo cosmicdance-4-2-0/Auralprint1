@@ -63,7 +63,8 @@ function rebaseVisualFrameClock() {
 
 async function main() {
   // Development opt-in. Expose snapshots only, never a graph or PCM buffer.
-  if (AudioEngine.readLevels && !(CONFIG.levelProbe.queryKey in window)) {
+  if (new URLSearchParams(window.location?.search).get(CONFIG.levelProbe.queryKey) === "1" &&
+      !(CONFIG.levelProbe.queryKey in window)) {
     Object.defineProperty(window, CONFIG.levelProbe.queryKey, { get: AudioEngine.readLevels });
   }
   UI.setCssVarsFromConfig();

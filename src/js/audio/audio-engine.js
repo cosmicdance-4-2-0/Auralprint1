@@ -19,8 +19,11 @@ function selectAudioTrack(audioTracks) {
    Audio Engine — complete time-domain and frequency-domain L/R/C analysis
    ========================================================================== */
 const AudioEngine = (() => {
-  const levels = new URLSearchParams(globalThis.location?.search).get(CONFIG.levelProbe.queryKey) === "1"
-    ? createLevelProbe(CONFIG.levelProbe) : null;
+  const query = new URLSearchParams(globalThis.location?.search);
+  const legacyRequested = query.get(CONFIG.levelProbe.engineKey) === "legacy";
+  const levels = createLevelProbe(CONFIG.levelProbe);
+  let legacy = legacyRequested;
+  let publishedSpectrum, publishedChannels;
   let audioContext = null;
 
   let activeUpstream = null;
@@ -150,7 +153,8 @@ const AudioEngine = (() => {
   }
 
   function teardown() {
-    levels?.detach();
+    levels.detach();
+    if (!legacy) publishSpectrum(null);
     disconnectRecorderTapConnection(outputGain);
     try { if (sourceNode) sourceNode.disconnect(); } catch {}
     try { if (splitter) splitter.disconnect(); } catch {}
@@ -188,6 +192,7 @@ const AudioEngine = (() => {
     status.corrLR = 0;
   }
 
+  // Deprecated AnalyserNode graph, retained for rollback and older contexts.
   function makeAnalyserBand(id, label) {
     const ctx = ensureContext();
     const a = ctx.createAnalyser();
@@ -213,6 +218,10 @@ const AudioEngine = (() => {
   }
 
   function applyAnalyserSettingsLive() {
+    if (!legacy) {
+      if (audioContext) levels.configure(runtime.settings.audio, state.bands.lowHz, audioContext.sampleRate);
+      return;
+    }
     for (const band of bands.values()) {
       band.analyser.smoothingTimeConstant = runtime.settings.audio.smoothingTimeConstant;
       if (band.analyser.fftSize !== runtime.settings.audio.fftSize) {
@@ -223,10 +232,7 @@ const AudioEngine = (() => {
     }
   }
 
-  function buildGraph(descriptor) {
-    const ctx = ensureContext();
-
-    outputGain = ctx.createGain();
+  function buildLegacyAnalysis(ctx) {
     splitter = ctx.createChannelSplitter(2);
 
     sumNode = ctx.createGain();
@@ -252,7 +258,15 @@ const AudioEngine = (() => {
     sumGainL.connect(sumNode);
     sumGainR.connect(sumNode);
     sumNode.connect(bandC.analyser);
+  }
 
+  function buildGraph(descriptor) {
+    const ctx = ensureContext();
+    outputGain = ctx.createGain();
+    // Choose exactly once for this graph. Never substitute legacy scores
+    // after a gap, a blocked module or a worker failure.
+    legacy = legacyRequested || !ctx.audioWorklet;
+    if (legacy) buildLegacyAnalysis(ctx);
     sourceNode.connect(outputGain);
     if (!descriptor || descriptor.monitorOutput !== false) outputGain.connect(ctx.destination);
     // Reattach any existing recorder tap destination to the rebuilt output path.
@@ -304,7 +318,7 @@ const AudioEngine = (() => {
     mediaStream = descriptor.sourceType === "media-stream" ? (descriptor.mediaStream || null) : null;
 
     buildGraph(activeUpstream);
-    if (levels) {
+    if (!legacy) {
       try {
         const track = mediaStream ? selectAudioTrack(mediaStream.getAudioTracks()) : null;
         levels.attach(ctx, sourceNode, activeUpstream.kind, mediaEl, track);
@@ -521,6 +535,8 @@ const AudioEngine = (() => {
     state.audio.isPlaying = false;
   }
 
+  // Deprecated read-driven path through sampleLegacy(). No production
+  // PCM measurement reads an AnalyserNode or changes Center gains.
   function computeRmsFromWaveform(wf) {
     let sumSq = 0;
     for (let i = 0; i < wf.length; i++) {
@@ -585,7 +601,7 @@ const AudioEngine = (() => {
     }
   }
 
-  function sample() {
+  function sampleLegacy() {
     if (!status.ready) return { ready: false, monoLike: true };
 
     const bandL = bands.get("L");
@@ -623,6 +639,57 @@ const AudioEngine = (() => {
     return { ready: true, monoLike: status.monoLike, bands: { L: bandL, R: bandR, C: bandC }, debug: { corrLR: status.corrLR } };
   }
 
+  function publishSpectrum(spectrum) {
+    const { channels } = state.bands;
+    if (spectrum === publishedSpectrum && channels === publishedChannels &&
+        state.bands.dominantIndex === (spectrum?.winners[0] ?? null)) return;
+    publishedSpectrum = spectrum;
+    publishedChannels = channels;
+    for (const id of ["L", "R", "C"]) {
+      const out = channels[id].energies01;
+      const input = spectrum?.channels[id] ?? spectrum?.channels.C;
+      if (!input) out.fill(0);
+      else for (let i = 0; i < out.length; i++) out[i] = clamp(input.response[i], 0, 1);
+    }
+    BandBank.updateGlobalDominant(spectrum?.winners[0] ?? null);
+  }
+
+  function sample() {
+    if (legacy) return { ...sampleLegacy(), engine: "legacy", status: legacyRequested ? "requested" : "no-worklet" };
+    const view = levels.read();
+    const m = view.measurement;
+    const spectrum = m?.valid ? view.spectrum : null;
+    publishSpectrum(spectrum);
+    const info = { engine: "pcm", status: view.status, ageFrames: view.ageFrames, measurement: m,
+      spectrum, spectrumAgeFrames: view.spectrumAgeFrames };
+    if (!m?.valid) return { ...info, ready: false, monoLike: true };
+
+    // The visual interface has three channels. Mirror confirmed mono here
+    // only, preserving absent measured L/R and unavailable correlation.
+    const mono = m.profile.layout === "mono";
+    const threshold = CONFIG.limits.monoDetect.lrCorrelationMonoThresh;
+    const monoLike = mono || (m.correlationLR >= threshold &&
+      Math.min(m.L.rms, m.R.rms) >= threshold * Math.max(m.L.rms, m.R.rms));
+    function channel(id) {
+      const rms = m[id].rms;
+      return { rms, energy01: computeEnergy01(rms), timeDomain: spectrum?.channels[id].timeDomain ?? null };
+    }
+    const C = channel("C");
+    return { ...info, ready: true, monoLike, bands: { L: mono ? C : channel("L"), R: mono ? C : channel("R"), C },
+      debug: { corrLR: m.correlationLR } };
+  }
+
+  function readLevels() {
+    if (legacy) return { status: "legacy", measurement: null };
+    const { spectrum, ...view } = levels.read();
+    if (spectrum) {
+      // Return metadata by value. The console cannot touch analysis buffers.
+      const { channels, ...metadata } = spectrum;
+      view.spectrum = structuredClone(metadata);
+    }
+    return view;
+  }
+
   let _onTrackEnded = null;
   let _onFilePlaybackError = null;
   let _isLoadRequestCurrent = null;
@@ -630,7 +697,7 @@ const AudioEngine = (() => {
   return { loadFile, playPause, stop, seekTo, unload, sample, applyPlaybackSettingsLive, applyAnalyserSettingsLive,
     attachSource,
     attachMediaStreamSource,
-    readLevels: levels?.read,
+    readLevels,
     // Recorder methods consume this descriptor only. They must not reach
     // into AudioEngine internals or mutate the playback/analyser graph directly.
     getRecorderTap() {

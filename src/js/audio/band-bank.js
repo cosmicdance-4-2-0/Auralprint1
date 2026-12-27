@@ -168,6 +168,7 @@ const BandBank = (() => {
     return idx;
   }
 
+  // Deprecated. Only the legacy graph uses overlapping normalized dB bins.
   function computeEnergiesFromAnalyser(analyserBand, audioContextSampleRate, targetEnergies) {
     const s = runtime.settings;
     const n = s.bands.count;
@@ -226,7 +227,7 @@ const BandBank = (() => {
 
   function updateGlobalDominant(dominantIndex) {
     state.bands.dominantIndex = dominantIndex;
-    state.bands.dominantName = BAND_NAMES[dominantIndex] || `Band ${dominantIndex}`;
+    state.bands.dominantName = dominantIndex === null ? "" : BAND_NAMES[dominantIndex] || `Band ${dominantIndex}`;
   }
 
   return { rebuild, bandIndexFromAngleRad, computeEnergiesFromAnalyser, updateGlobalDominant, getBandRangeData, formatBandRangeText };

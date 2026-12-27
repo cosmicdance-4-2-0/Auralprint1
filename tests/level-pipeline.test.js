@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { installCapture, installLevelWorker } from "../src/js/audio/level-pipeline.js";
 import { createLevelRun } from "../src/js/audio/level-run.js";
+import { createSpectrumKernel } from "../src/js/audio/spectrum.js";
+import { createSpectrumRun } from "../src/js/audio/spectrum-run.js";
 
 // Exercise the actual embedded entry points with a manually stepped port
 // schedule. Transfer ownership for real so a detached slot cannot pass a test.
-function fixture({ packetFrames = 4, poolSize = 2, windowFrames = 4 } = {}) {
+function fixture({ packetFrames = 4, poolSize = 2, windowFrames = 4, settings } = {}) {
   const packets = [], returns = [], views = [], faults = [];
   const control = { postMessage: value => faults.push(value), close() {} };
   let Capture;
@@ -25,11 +27,11 @@ function fixture({ packetFrames = 4, poolSize = 2, windowFrames = 4 } = {}) {
   const pipe = { postMessage: post(packets), close() {} };
   const port = { postMessage: post(returns) };
   const worker = { postMessage: value => views.push(structuredClone(value)) };
-  runInNewContext(`(${installLevelWorker})(${createLevelRun})`, { self: worker, Float32Array });
+  runInNewContext(`(${installLevelWorker})(${createLevelRun},${createSpectrumRun},${createSpectrumKernel})`, { self: worker, Float32Array });
   const profile = { runId: "1", sourceId: "fixture", tap: "pre-volume", configRevision: 0,
     sampleRateHz: 48000, windowFrames, hopFrames: windowFrames };
   control.onmessage({ data: pipe });
-  worker.onmessage({ data: { port, profile, packetFrames, poolSize } });
+  worker.onmessage({ data: { port, profile, packetFrames, poolSize, settings } });
   const recycle = () => pipe.onmessage({ data: returns.shift() });
   recycle();
   function send(frame, values, channels = 2) {
@@ -42,7 +44,7 @@ function fixture({ packetFrames = 4, poolSize = 2, windowFrames = 4 } = {}) {
   }
   return { send, packets, returns, views, faults, recycle,
     consume: () => port.onmessage({ data: packets.shift() }),
-    display: () => worker.onmessage({ data: null }),
+    display: (data = null) => worker.onmessage({ data }),
     stop: () => control.onmessage({ data: null }) };
 }
 
@@ -122,4 +124,52 @@ test("M2: stop and unsupported or changing layouts cannot publish a partial down
     assert.deepEqual(f.faults, reason ? [reason] : []);
     assert.equal(f.packets.length, 0);
   }
+});
+
+const config = { fftSize: 256, configRevision: 0, referenceHz: 60, smoothingTimeConstant: 0.1,
+  edges: [0, 20, 22000, 24000] };
+
+test("M4: a slow display sees only the newest spectrum, including explicit withdrawal", () => {
+  const f = fixture({ settings: config, packetFrames: 128, windowFrames: 128, poolSize: 1 });
+  function process(start) {
+    f.send(start, Array(128).fill(1));
+    f.consume();
+    f.recycle();
+  }
+  for (let i = 0; i < 10; i++) process(i * 128);
+  assert.equal(f.views.length, 1);
+  assert.equal(f.views[0].spectrum, null);
+  f.display();
+  const { spectrum } = f.views[1];
+  assert.equal(spectrum.endFrame, 1280);
+  assert.deepEqual(spectrum.winners, []); // The fixture sends exact opposite polarity.
+  assert.ok(spectrum.channels.L.powers[0] > 0);
+  process(1300);
+  f.display();
+  assert.equal(f.views.at(-1).spectrum, null);
+  process(1428);
+  f.display();
+  assert.equal(f.views.at(-1).spectrum.startFrame, 1300);
+});
+
+test("M4: a level-only update retains the preceding spectrum and an FFT resize retires it", () => {
+  const f = fixture({ settings: config, packetFrames: 32, windowFrames: 32 });
+  function process(i) {
+    f.send(i * 32, Array(32).fill(0.25), 1);
+    f.consume();
+    f.recycle();
+  }
+  for (let i = 0; i < 8; i++) { process(i); f.display(); }
+  assert.equal(f.views.at(-1).spectrum.endFrame, 256);
+  process(8);
+  assert.equal(Object.hasOwn(f.views.at(-1), "spectrum"), false);
+  f.display({ ...config, fftSize: 512, configRevision: 1 });
+  process(9);
+  assert.equal(f.views.at(-1).spectrum, null);
+  for (let i = 10; i < 25; i++) process(i);
+  f.display();
+  const { spectrum, measurement } = f.views.at(-1);
+  assert.deepEqual([spectrum.startFrame, spectrum.endFrame, spectrum.configRevision], [288, 800, 1]);
+  assert.equal(measurement.windows, 25);
+  assert.equal(measurement.missingFrames, 0);
 });

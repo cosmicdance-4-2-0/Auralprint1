@@ -1262,9 +1262,16 @@ const UI = (() => {
     const p = preferences;
     maybeRefreshRecordingUi();
 
-    const bandText = analysisFrame && analysisFrame.ready
+    let bandText = analysisFrame && analysisFrame.ready
       ? (analysisFrame.monoLike ? "mono-ish (L≈R)" : "stereo (L≠R)")
       : "n/a";
+    if (analysisFrame?.engine === "pcm") {
+      bandText = analysisFrame.ready
+        ? (analysisFrame.layout === "mono" ? "mono (L/R mirrored)" : analysisFrame.monoLike ? "stereo (L≈R)" : "stereo")
+        : analysisFrame.status;
+    } else if (analysisFrame?.engine === "legacy") {
+      bandText += " · legacy analysis (deprecated)";
+    }
 
     const recordingStatusText = formatRecordingAudioStatusSummary(state.recording);
     const hasAudioToast = performance.now() < _audioStatusToastUntilMs;
