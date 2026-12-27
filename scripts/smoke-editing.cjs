@@ -58,6 +58,10 @@ async function committed(page,control,before,item){await frames(page);const afte
 function wav(){const data=Buffer.alloc(44+48000*2*3);data.write('RIFF');data.writeUInt32LE(data.length-8,4);data.write('WAVEfmt ',8);data.writeUInt32LE(16,16);data.writeUInt16LE(1,20);data.writeUInt16LE(1,22);data.writeUInt32LE(48000,24);data.writeUInt32LE(96000,28);data.writeUInt16LE(2,32);data.writeUInt16LE(16,34);data.write('data',36);data.writeUInt32LE(data.length-44,40);for(let i=44;i<data.length;i+=2)data.writeInt16LE(Math.round(Math.sin(i*.03)*1000),i);return data;}
 async function drafts(page,fixture){
   for(const [id,draft] of [['inpBandFloorHz','37.125'],['inpBandFloorHz',''],['inpBandCeilingHz','22000.125'],['inpBandCeilingHz','']]){
+    // Every draft needs a fresh activation. Appending to an exhausted
+    // queue cannot trigger play if the preceding clip has already ended.
+    await page.evaluate(()=>document.getElementById('btnClearQueue').click());
+    await page.waitForFunction(()=>document.getElementById('btnPlay').disabled);
     await apply(page,fixture);await show(page,'Analysis');
     await page.evaluate(()=>{window.editingSmoke.delayFile=true;window.editingSmoke.waiting=false;});
     // A trusted gesture permits native audio; the returned play promise alone
