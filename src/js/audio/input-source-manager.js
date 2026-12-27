@@ -1,5 +1,5 @@
 import { createSourceState, state } from "../core/state.js";
-import { AudioEngine } from "./audio-engine.js";
+import { AudioEngine, selectAudioTrack } from "./audio-engine.js";
 
 /* =============================================================================
    Input Source Manager
@@ -52,15 +52,6 @@ function createInputSourceManager(deps = {}) {
     if (supported.noiseSuppression) audio.noiseSuppression = { ideal: false };
     if (supported.autoGainControl) audio.autoGainControl = { ideal: false };
     return { video: true, audio: Object.keys(audio).length ? audio : true };
-  }
-
-  function selectAudioTrack(audioTracks) {
-    // createMediaStreamSource selects the first audio track by Unicode ID order.
-    let selectedTrack = null;
-    for (const track of audioTracks) {
-      if (track && (!selectedTrack || track.id < selectedTrack.id)) selectedTrack = track;
-    }
-    return selectedTrack;
   }
 
   function readAudioChannelCount(audioTracks) {

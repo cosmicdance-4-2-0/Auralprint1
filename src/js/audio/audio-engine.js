@@ -4,11 +4,23 @@ import { runtime } from "../core/preferences.js";
 import { state } from "../core/state.js";
 import { BandBankController } from "./band-bank-controller.js";
 import { BandBank } from "./band-bank.js";
+import { createLevelProbe } from "./level-probe.js";
+
+function selectAudioTrack(audioTracks) {
+  // createMediaStreamSource selects the first audio track by Unicode ID order.
+  let selectedTrack = null;
+  for (const track of audioTracks) {
+    if (track && (!selectedTrack || track.id < selectedTrack.id)) selectedTrack = track;
+  }
+  return selectedTrack;
+}
 
 /* =============================================================================
    Audio Engine — complete time-domain and frequency-domain L/R/C analysis
    ========================================================================== */
 const AudioEngine = (() => {
+  const levels = new URLSearchParams(globalThis.location?.search).get(CONFIG.levelProbe.queryKey) === "1"
+    ? createLevelProbe(CONFIG.levelProbe) : null;
   let audioContext = null;
 
   let activeUpstream = null;
@@ -138,6 +150,7 @@ const AudioEngine = (() => {
   }
 
   function teardown() {
+    levels?.detach();
     disconnectRecorderTapConnection(outputGain);
     try { if (sourceNode) sourceNode.disconnect(); } catch {}
     try { if (splitter) splitter.disconnect(); } catch {}
@@ -291,6 +304,15 @@ const AudioEngine = (() => {
     mediaStream = descriptor.sourceType === "media-stream" ? (descriptor.mediaStream || null) : null;
 
     buildGraph(activeUpstream);
+    if (levels) {
+      try {
+        const track = mediaStream ? selectAudioTrack(mediaStream.getAudioTracks()) : null;
+        levels.attach(ctx, sourceNode, activeUpstream.kind, mediaEl, track);
+      } catch {
+        levels.detach();
+        levels.withdraw("unavailable");
+      }
+    }
     return true;
   }
 
@@ -362,6 +384,7 @@ const AudioEngine = (() => {
       state.audio.isLoaded = false;
       state.audio.filename = "";
       state.audio.isPlaying = false;
+      levels?.withdraw("media-error");
       state.audio.transportError = playbackErrorMessage;
       if (mediaEl === nextMediaEl && typeof AudioEngine._onFilePlaybackError === "function") {
         try {
@@ -381,10 +404,12 @@ const AudioEngine = (() => {
     }, sig);
     nextMediaEl.addEventListener("pause", () => {
       if (!isCurrentMedia()) return;
+      if (nextMediaEl.paused) levels?.withdraw("paused");
       state.audio.isPlaying = false;
     }, sig);
     nextMediaEl.addEventListener("ended", () => {
       if (!isCurrentMedia()) return;
+      levels?.withdraw("ended");
       state.audio.isPlaying = false;
       if (typeof AudioEngine._onTrackEnded === "function") {
         AudioEngine._onTrackEnded();
@@ -466,13 +491,24 @@ const AudioEngine = (() => {
         state.audio.transportError = describePlaybackError(err);
         return;
       }
-    } else target.pause();
+    } else {
+      levels?.withdraw("paused");
+      target.pause();
+    }
 
     state.audio.isPlaying = !target.paused;
   }
 
+  // Invalidate before changing the cursor. The seeking event is asynchronous.
+  function seekTo(el, time) {
+    if (!el || el !== AudioEngine.getMediaEl()) return;
+    levels?.withdraw("seeking");
+    el.currentTime = time;
+  }
+
   function stop() {
     if (!mediaEl) return;
+    levels?.withdraw("paused");
     mediaEl.pause();
     try { mediaEl.currentTime = 0; } catch {}
     state.audio.isPlaying = false;
@@ -591,9 +627,10 @@ const AudioEngine = (() => {
   let _onFilePlaybackError = null;
   let _isLoadRequestCurrent = null;
 
-  return { loadFile, playPause, stop, unload, sample, applyPlaybackSettingsLive, applyAnalyserSettingsLive,
+  return { loadFile, playPause, stop, seekTo, unload, sample, applyPlaybackSettingsLive, applyAnalyserSettingsLive,
     attachSource,
     attachMediaStreamSource,
+    readLevels: levels?.read,
     // Recorder methods consume this descriptor only. They must not reach
     // into AudioEngine internals or mutate the playback/analyser graph directly.
     getRecorderTap() {
@@ -635,4 +672,4 @@ const AudioEngine = (() => {
    no-track, decoding, ready, and waveform-unavailable.
    ========================================================================== */
 
-export { AudioEngine };
+export { AudioEngine, selectAudioTrack };

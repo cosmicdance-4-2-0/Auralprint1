@@ -42,6 +42,17 @@ Build outputs:
 
 The portable file is designed to run without adjacent assets. Direct local-file usage has owner-reported browser coverage, but fully network-disabled operation remains an open acceptance check. Hosted packaging does not provide a service worker or offline caching. When preparing a new release, replace the version-specific OG artwork and update the `image`/`image_alt` entries in the hosted-site configuration; the assembler updates the HTML automatically.
 
+### Experimental level probe on the math overhaul branch
+
+Open either newly built edition with `?ap116Levels=1` before any URL fragment. Play a File or use Mic or Stream, then evaluate `window.ap116Levels` in the browser console for a fresh snapshot. This opt-in leaves the existing analyzers in charge of the visuals. Ordinary launches create no probe worker. The flag is outside Scene presets, but a copied URL can retain it. Remove it before sharing an ordinary link.
+
+The probe measures the source before playback gain. Its trial windows span 20 ms with a 10 ms hop, rounded to AudioContext frames. Use `measurement` only when `measurement?.valid` is true. Its interval runs from `startFrame` inclusive to `endFrame` exclusive on the context clock. Coverage begins when capture has buffers. A seek, pause or source change ends the run and discards any partial packet.
+
+- `ageFrames` measures lag from the end of the latest observation, or from startup while waiting. After eight 512-frame packets plus one hop, the snapshot reports `stale` and withholds levels. Check `status` for inactivity or unavailable capture.
+- `packets` counts consumed packets and `highWater` counts the most slots in use at a send. `dropped` counts frames skipped for lack of a free slot. A subsequent packet exposes the gap in `measurement.missingFrames`. Loss at the end of a run can remain unknown.
+
+After building, run `node scripts/validate-116-levels.mjs` with Chromium installed as above. It checks the offline portable file and hosted bundle, forces a worker stall, compares tapped and untapped renders, and exercises source and recorder ownership with synthetic tracks. Native permissions and physical audio timing still need device tests.
+
 ## Sharing in Build 116
 
 **Copy Share Link** writes a compact schema-16 link using native DEFLATE (`#z=`) when compression and decompression work. It shares the authored Scene view. If compression is unavailable, it writes an uncompressed schema-16 link (`#p=`) and explains the fallback. If clipboard access fails, copy the complete link from the address bar.

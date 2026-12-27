@@ -130,7 +130,7 @@ const Scrubber = (() => {
     const step = e.shiftKey ? 30 : 5;
     const target = key === "Home" ? 0 : key === "End" ? el.duration
       : el.currentTime + (key === "ArrowLeft" || key === "ArrowDown" ? -step : step);
-    el.currentTime = clamp(target, 0, el.duration);
+    AudioEngine.seekTo(el, clamp(target, 0, el.duration));
     syncPlaybackAccessibility(el);
   }
 
@@ -274,7 +274,7 @@ const Scrubber = (() => {
   function seekToFraction(frac) {
     const el = getMediaEl();
     if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
-    el.currentTime = clamp(frac, 0, 1) * el.duration;
+    AudioEngine.seekTo(el, clamp(frac, 0, 1) * el.duration);
     syncPlaybackAccessibility();
   }
 

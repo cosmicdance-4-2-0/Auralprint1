@@ -20,6 +20,16 @@ function defaultOrb(identity) {
    CONFIG — Canonical truth (never mutated)
    ========================================================================== */
 const CONFIG = deepFreeze({
+  // AP116 M2. Development-only capture policy, outside persisted Scene settings.
+  // Eight stereo packets hold 32 KiB. A result older than the whole pool plus
+  // one hop cannot represent current levels within this trial's lag allowance.
+  levelProbe: {
+    queryKey: "ap116Levels",
+    windowMs: 20,
+    hopMs: 10,
+    packetFrames: 512,
+    poolSize: 8,
+  },
   // URL/protocol resource admission, not limits on Scene configuration itself.
   // 64 MiB accommodates 4096 fully independent Orbs with all 256 selections
   // (over one million assignments), full legacy fields and generous opaque IDs.

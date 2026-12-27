@@ -5,54 +5,56 @@
  * read() returns the last immutable observation, including coverage since
  * firstFrame. Inspect valid before using levels. No samples are synthesized.
  */
-function level(sumSquares, samplePeak, length) {
-  const meanSquare = sumSquares / length;
-  const rms = Math.sqrt(meanSquare);
-  return Object.freeze({ meanSquare, rms, samplePeak, crestRatio: rms ? samplePeak / rms : null });
-}
-
-// Recompute each complete window. This avoids accumulating subtraction error
-// as a loud transient leaves an otherwise quiet window. The order of the ring
-// slots is immaterial to these statistics and independent of packet boundaries.
-function measure(left, right) {
-  let ll = 0, rr = 0, lr = 0, cc = 0;
-  let peakL = 0, peakR = 0, peakC = 0;
-  const n = left.length;
-  for (let i = 0; i < n; i++) {
-    const l = left[i];
-    ll += l * l;
-    peakL = Math.max(peakL, Math.abs(l));
-    if (right) {
-      const r = right[i];
-      const c = (l + r) / 2;
-      rr += r * r;
-      lr += l * r;
-      cc += c * c;
-      peakR = Math.max(peakR, Math.abs(r));
-      peakC = Math.max(peakC, Math.abs(c));
-    }
-  }
-  const first = level(ll, peakL, n);
-  if (!right) {
-    // Confirmed mono. No synthetic left/right observations.
-    return { L: null, R: null, C: first, meanChannelPower: first.meanSquare, correlationLR: null };
-  }
-  // Even the product of two squared minimum nonzero Float32 samples fits
-  // in a Number. Only a zero-energy side has no direction. Bound roundoff.
-  const correlationLR = ll && rr ? Math.max(-1, Math.min(1, lr / Math.sqrt(ll * rr))) : null;
-  return {
-    L: first, R: level(rr, peakR, n), C: level(cc, peakC, n),
-    meanChannelPower: (ll + rr) / (2 * n), correlationLR,
-  };
-}
-
-function frameIndex(value) {
-  return Number.isSafeInteger(value) && value >= 0;
-}
-
+// Keep this factory self-contained. The standalone build embeds the same
+// function in its analysis worker without a second bundling step.
 export function createLevelRun({
   runId, sourceId, tap, configRevision, layout, sampleRateHz, firstFrame, windowFrames, hopFrames,
 }) {
+  function level(sumSquares, samplePeak, length) {
+    const meanSquare = sumSquares / length;
+    const rms = Math.sqrt(meanSquare);
+    return Object.freeze({ meanSquare, rms, samplePeak, crestRatio: rms ? samplePeak / rms : null });
+  }
+
+  // Recompute each complete window. This avoids accumulating subtraction error
+  // as a loud transient leaves an otherwise quiet window. The order of the ring
+  // slots is immaterial to these statistics and independent of packet boundaries.
+  function measure(left, right) {
+    let ll = 0, rr = 0, lr = 0, cc = 0;
+    let peakL = 0, peakR = 0, peakC = 0;
+    const n = left.length;
+    for (let i = 0; i < n; i++) {
+      const l = left[i];
+      ll += l * l;
+      peakL = Math.max(peakL, Math.abs(l));
+      if (right) {
+        const r = right[i];
+        const c = (l + r) / 2;
+        rr += r * r;
+        lr += l * r;
+        cc += c * c;
+        peakR = Math.max(peakR, Math.abs(r));
+        peakC = Math.max(peakC, Math.abs(c));
+      }
+    }
+    const first = level(ll, peakL, n);
+    if (!right) {
+      // Confirmed mono. No synthetic left/right observations.
+      return { L: null, R: null, C: first, meanChannelPower: first.meanSquare, correlationLR: null };
+    }
+    // Even the product of two squared minimum nonzero Float32 samples fits
+    // in a Number. Only a zero-energy side has no direction. Bound roundoff.
+    const correlationLR = ll && rr ? Math.max(-1, Math.min(1, lr / Math.sqrt(ll * rr))) : null;
+    return {
+      L: first, R: level(rr, peakR, n), C: level(cc, peakC, n),
+      meanChannelPower: (ll + rr) / (2 * n), correlationLR,
+    };
+  }
+
+  function frameIndex(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+
   if (![runId, sourceId, tap].every(id => typeof id === "string" && id.trim()) ||
       !frameIndex(configRevision) || !["mono", "stereo", "unknown"].includes(layout)) {
     throw new TypeError("Expected a named run, source, tap, configuration revision and layout.");

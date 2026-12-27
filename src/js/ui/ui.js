@@ -2083,7 +2083,7 @@ const UI = (() => {
           if (el && Number.isFinite(el.duration)) {
             const step = e.shiftKey ? 30 : 5;
             const delta = (e.code === "ArrowRight" ? step : -step);
-            el.currentTime = clamp(el.currentTime + delta, 0, el.duration);
+            AudioEngine.seekTo(el, clamp(el.currentTime + delta, 0, el.duration));
           }
         }
       }, { passive: false });

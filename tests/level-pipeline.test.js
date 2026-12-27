@@ -1,0 +1,125 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
+import { installCapture, installLevelWorker } from "../src/js/audio/level-pipeline.js";
+import { createLevelRun } from "../src/js/audio/level-run.js";
+
+// Exercise the actual embedded entry points with a manually stepped port
+// schedule. Transfer ownership for real so a detached slot cannot pass a test.
+function fixture({ packetFrames = 4, poolSize = 2, windowFrames = 4 } = {}) {
+  const packets = [], returns = [], views = [], faults = [];
+  const control = { postMessage: value => faults.push(value), close() {} };
+  let Capture;
+  const clock = {
+    AudioWorkletProcessor: class { constructor() { this.port = control; } },
+    registerProcessor: (_, type) => { Capture = type; },
+  };
+  runInNewContext(`(${installCapture})("test")`, clock);
+  const node = new Capture({ processorOptions: { packetFrames } });
+  function post(queue) {
+    return (data, transfer) => {
+      queue.push(structuredClone(data, { transfer }));
+      for (const buffer of transfer) assert.equal(buffer.byteLength, 0);
+    };
+  }
+  const pipe = { postMessage: post(packets), close() {} };
+  const port = { postMessage: post(returns) };
+  const worker = { postMessage: value => views.push(structuredClone(value)) };
+  runInNewContext(`(${installLevelWorker})(${createLevelRun})`, { self: worker, Float32Array });
+  const profile = { runId: "1", sourceId: "fixture", tap: "pre-volume", configRevision: 0,
+    sampleRateHz: 48000, windowFrames, hopFrames: windowFrames };
+  control.onmessage({ data: pipe });
+  worker.onmessage({ data: { port, profile, packetFrames, poolSize } });
+  const recycle = () => pipe.onmessage({ data: returns.shift() });
+  recycle();
+  function send(frame, values, channels = 2) {
+    clock.currentFrame = frame;
+    const input = Array.from({ length: channels }, (_, c) => Float32Array.from(values, x => c ? -x : x));
+    const original = structuredClone(input);
+    const keepAlive = node.process([input]);
+    assert.deepEqual(input, original);
+    return keepAlive;
+  }
+  return { send, packets, returns, views, faults, recycle,
+    consume: () => port.onmessage({ data: packets.shift() }),
+    display: () => worker.onmessage({ data: null }),
+    stop: () => control.onmessage({ data: null }) };
+}
+
+test("M2: a returned buffer cannot replace the partial packet between render quanta", () => {
+  const f = fixture();
+  f.send(101, [1, 2, 3, 4, 5]);
+  f.consume();
+  f.recycle(); // Arrives after the first sample of the next packet.
+  f.send(106, [6, 7]);
+  f.send(108, [8]);
+  assert.equal(f.packets[0].startFrame, 105);
+  assert.deepEqual([...f.packets[0].samples], [5, 6, 7, 8, -5, -6, -7, -8]);
+  f.consume();
+  f.display();
+  assert.equal(f.views.at(-1).measurement.endFrame, 109);
+  assert.equal(f.views.at(-1).measurement.missingFrames, 0);
+});
+
+test("M2: a stalled worker drops exact intervals and requires fresh window support", () => {
+  const f = fixture({ windowFrames: 8 });
+  f.send(100, Array(13).fill(1));
+  assert.equal(f.packets.length, 2);
+  f.consume(); f.consume(); f.display();
+  assert.equal(f.views.at(-1).measurement.C.rms, 0);
+  f.recycle(); f.recycle();
+  f.send(113, [2, 2, 2, 2]);
+  f.consume(); f.display();
+  const gap = f.views.at(-1);
+  assert.equal(gap.highWater, 2);
+  assert.equal(gap.dropped, 5);
+  assert.equal(gap.measurement.valid, false);
+  assert.equal(gap.measurement.reason, "gap");
+  assert.deepEqual(gap.measurement.firstGap, { startFrame: 108, endFrame: 113 });
+  f.send(117, [2, 2, 2, 2]);
+  f.consume(); f.display();
+  const fresh = f.views.at(-1).measurement;
+  assert.deepEqual([fresh.startFrame, fresh.endFrame, fresh.missingFrames, fresh.L.rms], [113, 121, 5, 2]);
+});
+
+test("M2: a stalled display coalesces summaries while the worker keeps recycling", () => {
+  const f = fixture({ poolSize: 1 });
+  for (let i = 0; i < 100; i++) {
+    f.send(i * 4, [i, i, i, i], 1);
+    f.consume();
+    f.recycle();
+  }
+  assert.equal(f.views.length, 1);
+  f.display();
+  assert.equal(f.views.length, 2);
+  const { measurement, dropped, packets } = f.views[1];
+  assert.equal(packets, 100);
+  assert.equal(dropped, 0);
+  assert.equal(measurement.windows, 100);
+  assert.equal(measurement.L, null);
+  assert.equal(measurement.C.rms, 99);
+});
+
+test("M2: a clock hole discards the partial packet without losing its slot", () => {
+  const f = fixture({ poolSize: 1 });
+  f.send(0, [1, 1]);
+  f.send(2, [], 0);
+  f.send(7, [2, 2, 2, 2]);
+  f.consume();
+  const { measurement, dropped } = f.views[0];
+  assert.deepEqual(measurement.firstGap, { startFrame: 0, endFrame: 7 });
+  assert.equal(measurement.startFrame, 7);
+  assert.equal(measurement.L.rms, 2);
+  assert.equal(dropped, 0); // Missing support, distinct from pool starvation.
+});
+
+test("M2: stop and unsupported or changing layouts cannot publish a partial downmix", () => {
+  for (const [channels, reason] of [[3, "unsupported-layout"], [1, "layout-changed"], [2, null]]) {
+    const f = fixture();
+    f.send(0, [1, 2]);
+    if (!reason) f.stop();
+    assert.equal(f.send(2, [3, 4], channels), false);
+    assert.deepEqual(f.faults, reason ? [reason] : []);
+    assert.equal(f.packets.length, 0);
+  }
+});
