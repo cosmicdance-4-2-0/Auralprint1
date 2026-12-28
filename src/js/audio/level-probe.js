@@ -42,8 +42,8 @@ function blocked({ context, media, track }) {
   return null;
 }
 
-export function packetCapacity(policy, rate) {
-  return Math.ceil(rate * policy.poolMs / (1000 * policy.packetFrames));
+export function packetCapacity(policy, rate, durationMs = policy.poolMs) {
+  return Math.ceil(rate * durationMs / (1000 * policy.packetFrames));
 }
 
 export function createLevelProbe(policy) {
@@ -96,8 +96,10 @@ export function createLevelProbe(policy) {
       runId, sourceId, tap: "pre-volume", sampleRateHz: rate, configRevision: 0,
       windowFrames: Math.round(rate * policy.windowMs / 1000), hopFrames,
     };
+    // Queued input may still be useful for overlap after the view expires.
+    const freshnessFrames = packetCapacity(policy, rate, policy.freshnessMs) * packetFrames;
     const run = {
-      source, poolFrames: poolSize * packetFrames, maxAgeFrames: poolSize * packetFrames + hopFrames,
+      source, freshnessFrames, maxAgeFrames: freshnessFrames + hopFrames,
       startedAt: Math.round(context.currentTime * rate),
     };
     active = run;
@@ -185,7 +187,7 @@ export function createLevelProbe(policy) {
     // coverage until a fresh observation arrives, never age a gap into silence.
     if (ageFrames > active.maxAgeFrames) return { status: "stale", ageFrames, measurement: null };
     const spectrumAgeFrames = lastSpectrum && Math.max(0, frame - lastSpectrum.endFrame);
-    const spectrum = lastSpectrum && spectrumAgeFrames <= active.poolFrames + lastSpectrum.hopFrames
+    const spectrum = lastSpectrum && spectrumAgeFrames <= active.freshnessFrames + lastSpectrum.hopFrames
       ? lastSpectrum : null;
     return { measurement: null, ...latest, status, ageFrames, spectrum, spectrumAgeFrames };
   }

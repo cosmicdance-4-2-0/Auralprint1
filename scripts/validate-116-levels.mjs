@@ -66,7 +66,8 @@ async function ready(page, oldId = null) {
     const v = window.ap116Levels;
     return v.status === "ready" && v.measurement.profile.runId !== old && v.measurement.windows > 3 && v;
   }, oldId);
-  return snapshot.jsonValue();
+  try { return await snapshot.jsonValue(); }
+  finally { await snapshot.dispose(); }
 }
 
 async function exercise(url) {
@@ -517,6 +518,93 @@ async function unavailable() {
   }
 }
 
+// Interrupt the current File, then let real EOF advance the queue. Unequal
+// levels distinguish the next source from a delayed buffer of the old one.
+async function churn() {
+  const page = await open(portable);
+  const session = await page.context().newCDPSession(page);
+  const observations = [];
+  let created = 0, closed = 0;
+  page.on("worker", worker => { created++; worker.once("close", () => closed++); });
+  const key = key => page.evaluate(key => {
+    document.querySelector("#scrubberCanvas").dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    return window.ap116Levels.measurement === null;
+  }, key);
+  const checkpoint = async count => {
+    await session.send("HeapProfiler.collectGarbage");
+    assert.equal(page.workers().length, count === "clear" ? 0 : 1);
+    const counters = await session.send("Memory.getDOMCounters");
+    const { usedSize } = await session.send("Runtime.getHeapUsage");
+    observations.push({ count, workers: page.workers().length, usedSize, ...counters });
+  };
+  const fresh = async old => {
+    const handle = await page.waitForFunction(old => {
+      const v = window.ap116Levels;
+      return v.measurement?.valid && v.measurement.profile.runId !== old && v.spectrum && v;
+    }, old);
+    try { return await handle.jsonValue(); }
+    finally { await handle.dispose(); }
+  };
+  try {
+    await page.setInputFiles("#fileInput", [wave("a.wav", 44100, [-8192]), wave("b.wav", 44100, [-16384])]);
+    const first = await fresh(null);
+    assert.equal(first.measurement.C.rms, .25);
+    let run = first.measurement.profile.runId;
+    await checkpoint(0);
+    for (let i = 1; i <= 12; i++) {
+      assert.ok(await key(i % 2 ? "ArrowRight" : "Home"));
+      const view = await fresh(run);
+      const { profile } = view.measurement;
+      assert.equal(profile.sourceId, first.measurement.profile.sourceId);
+      assert.equal(view.measurement.C.rms, .25);
+      assert.equal(view.spectrum.runId, profile.runId);
+      assert.ok(view.spectrum.startFrame >= profile.firstFrame);
+      run = profile.runId;
+      if (i % 4 === 0) await checkpoint(i);
+    }
+    assert.ok(await key("End"));
+    const next = await fresh(run);
+    assert.notEqual(next.measurement.profile.sourceId, first.measurement.profile.sourceId);
+    assert.equal(next.measurement.C.rms, .5);
+    assert.equal(next.spectrum.runId, next.measurement.profile.runId);
+    await page.evaluate(() => document.getElementById("btnClearQueue").click());
+    await page.waitForFunction(() => window.ap116Levels.status === "idle");
+    await verifyShutdown(page);
+    assert.ok(created >= 14); // Two Files and twelve restarts.
+    assert.equal(closed, created);
+    await checkpoint("clear");
+    report.lifecycle = { observations, created, closed };
+  } finally { await page.close(); }
+}
+
+// Stub only acquisition. No physical microphone or display requests.
+async function rejectedInputs() {
+  const page = await open(hosted);
+  try {
+    await page.goto(hosted + "source" + flag);
+    const result = await page.evaluate(async () => {
+      const { InputSourceManager: manager } = await import("/src/js/audio/input-source-manager.js");
+      const { AudioEngine: engine } = await import("/src/js/audio/audio-engine.js");
+      const denied = async () => { throw new DOMException("denied by test", "NotAllowedError"); };
+      const results = [];
+      for (const request of [denied, undefined]) {
+        navigator.mediaDevices.getUserMedia = request;
+        navigator.mediaDevices.getDisplayMedia = request;
+        for (const activate of [manager.activateMic, manager.activateStream]) {
+          const result = await activate();
+          if (result.ok || engine.readLevels().measurement) throw Error("Rejected input published measurements");
+          results.push(result.errorCode);
+        }
+      }
+      await manager.teardownActiveSource();
+      return results;
+    });
+    assert.deepEqual(result, ["mic-denied", "stream-denied-or-cancelled", "mic-unsupported", "stream-unsupported"]);
+    assert.equal(page.workers().length, 0);
+    report.rejectedInputs = result;
+  } finally { await page.close(); }
+}
+
 try {
   await defaultEngine();
   await fileRecorder();
@@ -524,6 +612,8 @@ try {
   await unavailable();
   await exercise(portable);
   await exercise(hosted);
+  await churn();
+  await rejectedInputs();
   assert.deepEqual(report.errors, []);
   console.log(JSON.stringify(report, null, 2));
 } finally {

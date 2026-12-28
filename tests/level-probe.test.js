@@ -163,6 +163,34 @@ test("M4: edits fence old spectra without interrupting levels or reconfiguring o
   assert.equal(h.workers.length, 1);
 });
 
+test("M5: extra capture slots do not increase the M4 display age limits", async t => {
+  const h = host(t), rate = h.context.sampleRate;
+  h.probe.configure(CONFIG.defaults.audio, [0, 20, 22000], rate);
+  h.modules.resolve();
+  h.attach();
+  await h.modules.promise;
+  const w = h.workers[0], { profile } = w;
+  const endFrame = 8192, hopFrames = 2048;
+  const publish = end => w.onmessage({ data: {
+    measurement: { profile, valid: true, endFrame: end },
+    spectrum: { runId: profile.runId, configRevision: 0, endFrame, hopFrames },
+  } });
+  const at = frame => {
+    h.context.currentTime = frame / rate;
+    return h.probe.read();
+  };
+  // M4 rounded 160 ms up to 15 packets at 48 kHz, then allowed one hop.
+  const limit = endFrame + 15 * 512;
+  publish(endFrame);
+  assert.equal(at(limit + profile.hopFrames).status, "ready");
+  assert.equal(at(limit + profile.hopFrames + 1).measurement, null);
+  assert.equal(h.probe.read().status, "stale");
+  publish(limit + hopFrames);
+  assert.equal(at(limit + hopFrames).spectrum.endFrame, endFrame);
+  assert.equal(at(limit + hopFrames + 1).spectrum, null);
+  assert.equal(h.probe.read().status, "ready");
+});
+
 test("M4: packet capacity covers the time budget within one whole packet", () => {
   const policy = CONFIG.levelProbe;
   for (const rate of [32000, 44100, 48000, 96000]) {

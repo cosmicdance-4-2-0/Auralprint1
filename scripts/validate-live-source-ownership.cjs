@@ -83,6 +83,9 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
         const { InputSourceManager } = await import('/src/js/audio/input-source-manager.js');
         // Prime the existing passive recorder branch before any live attachment.
         probe.tap = AudioEngine.getRecorderTap().ensureStream();
+        probe.read = () => AudioEngine.sample();
+        const { state } = await import('/src/js/core/state.js');
+        probe.sourceKind = () => state.source.kind;
         for (const [kind, method] of [['mic', 'activateMic'], ['stream', 'activateStream']]) {
           const original = InputSourceManager[method];
           InputSourceManager[method] = async (...args) => {
@@ -101,8 +104,10 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
         const { AudioEngine } = await import('/src/js/audio/audio-engine.js');
         const probe = window.rc03;
         const graph = probe.graphs.find(graph => graph.stream === probe.streams[winner]);
+        const sample = AudioEngine.sample();
         return {
-          source: structuredClone(state.source), sampleReady: AudioEngine.sample().ready,
+          source: structuredClone(state.source), sampleReady: sample.ready,
+          sourceId: sample.measurement?.profile.sourceId, runId: sample.measurement?.profile.runId,
           winningUpstream: AudioEngine.getRecorderTap().ensureStream() === probe.streams[winner],
           winningGraphDisconnects: graph?.disconnects,
           trackStates: Object.fromEntries(Object.entries(probe.streams).map(([kind, stream]) => [kind, stream.getTracks().map(track => track.readyState)])),
@@ -118,11 +123,26 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
       assert.equal(result.source.sessionActive, true);
       assert.equal(result.source.errorCode, '');
       assert.equal(result.source.errorMessage, '');
-      assert.equal(result.sampleReady, true);
+      if (result.sampleReady) assert.ok(result.sourceId.startsWith(winner + '-'));
       assert.equal(result.winningUpstream, true);
       assert.equal(result.winningGraphDisconnects, 0);
       assert.ok(result.trackStates[winner].every(state => state === 'live'));
       assert.ok(result.recorderTracks.every(state => state === 'live'));
+    }
+
+    // Graph ownership is established immediately. PCM needs a complete window.
+    async function firstOutput(page, kind, priorRun, previousEnd = -1) {
+      const output = await page.waitForFunction(previousEnd => {
+        const sample = window.rc03.read();
+        if (!sample.ready || !sample.spectrum || sample.spectrum.endFrame <= previousEnd) return false;
+        return { source: sample.measurement.profile.sourceId, run: sample.measurement.profile.runId,
+          spectrumRun: sample.spectrum.runId, end: sample.spectrum.endFrame };
+      }, previousEnd);
+      const value = await output.jsonValue();
+      assert.ok(value.source.startsWith(kind + '-'));
+      assert.equal(value.spectrumRun, value.run);
+      if (priorRun) assert.equal(value.run, priorRun);
+      return value;
     }
 
     for (const [loser, winner] of [['mic', 'stream'], ['stream', 'mic']]) {
@@ -134,27 +154,35 @@ const version = fs.readFileSync(path.join(root, 'version'), 'utf8').trim();
         try {
           await page.locator(loser === 'mic' ? '#btnSourceMic' : '#btnSourceStream').click();
           await page.waitForFunction(({ mode, loser }) => mode === 'normal' ? !!window.rc03.results[loser] : !!window.rc03.entered, { mode, loser });
-          if (mode === 'normal') assertWinner(await snapshot(page, loser), loser);
+          if (mode === 'normal') {
+            const active = await snapshot(page, loser);
+            assertWinner(active, loser);
+            await firstOutput(page, loser, active.runId);
+          }
           await page.locator(winner === 'mic' ? '#btnSourceMic' : '#btnSourceStream').click();
           await page.waitForFunction(winner => !!window.rc03.results[winner], winner);
           const before = await snapshot(page, winner);
           assertWinner(before, winner);
+          const initial = await firstOutput(page, winner, before.runId);
           if (mode !== 'normal') {
             await page.evaluate(() => window.rc03.release());
             await page.waitForFunction(loser => !!window.rc03.results[loser], loser);
           }
           const after = await snapshot(page, winner);
           assertWinner(after, winner);
+          const continued = await firstOutput(page, winner, initial.run, initial.end);
+          assert.equal(continued.source, initial.source);
+          assert.ok(continued.end > initial.end);
           assert.deepEqual(after.source, before.source);
           assert.ok(after.trackStates[loser].every(state => state === 'ended'));
           if (mode !== 'normal') assert.equal(after.results[loser].errorCode, `${loser}-activation-cancelled`);
           await page.locator('#btnSourceFile').click();
-          await page.waitForFunction(async () => (await import('/src/js/core/state.js')).state.source.kind === 'none');
+          await page.waitForFunction(() => window.rc03.sourceKind() === 'none');
           const teardown = await snapshot(page, winner);
           assert.equal(teardown.sampleReady, false);
           assert.ok(teardown.trackStates[winner].every(state => state === 'ended'));
           assert.deepEqual(page.errors, []);
-          evidence.push({ case: caseName, passed: true, before, after, teardown, errors: page.errors });
+          evidence.push({ case: caseName, passed: true, before, after, initial, continued, teardown, errors: page.errors });
         } catch (error) {
           evidence.push({ case: caseName, passed: false, error: error.message, snapshot: await snapshot(page, winner) });
         } finally { await page.close(); }

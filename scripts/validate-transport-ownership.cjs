@@ -63,6 +63,13 @@ function makeWav() {
       });
       await page.goto('http://localhost/');
       await page.waitForFunction(() => document.getElementById('btnPlay')?.textContent === 'Play');
+      await page.evaluate(async () => {
+        const { AudioEngine } = await import('/src/js/audio/audio-engine.js');
+        const { state } = await import('/src/js/core/state.js');
+        window.rc04.current = () => AudioEngine.getMediaEl() === window.rc04.replacement;
+        window.rc04.read = () => AudioEngine.sample();
+        window.rc04.loaded = () => state.audio.filename === 'B.wav' && state.source.status === 'active';
+      });
       await page.locator('#btnToggleQueue').click();
       await upload(page, 'A.wav', 1);
       await page.locator('#btnStop').click();
@@ -78,9 +85,10 @@ function makeWav() {
         const { state } = await import('/src/js/core/state.js');
         const { AudioEngine } = await import('/src/js/audio/audio-engine.js');
         const { Queue } = await import('/src/js/audio/queue.js');
-        const el = AudioEngine.getMediaEl();
+        const el = AudioEngine.getMediaEl(), sample = AudioEngine.sample();
         return { audio: { ...state.audio }, source: structuredClone(state.source), queue: Queue.snapshot(),
-          graphReady: AudioEngine.sample().ready, media: el ? { paused: el.paused, src: el.src } : null,
+          sampleReady: sample.ready, levelStatus: sample.status, runId: sample.measurement?.profile.runId,
+          media: el ? { paused: el.paused, src: el.src } : null,
           currentIsReplacement: !!el && el === window.rc04.replacement,
           status: document.getElementById('audioStatus').textContent,
           calls: structuredClone(window.rc04.calls), writes: structuredClone(window.rc04.writes) };
@@ -129,7 +137,7 @@ function makeWav() {
       await page.waitForFunction(() => window.rc04.settled >= 1);
     }
     function assertIdle(result) {
-      assert.equal(result.media, null); assert.equal(result.graphReady, false);
+      assert.equal(result.media, null); assert.equal(result.sampleReady, false);
       assert.deepEqual(result.audio, { isLoaded: false, isPlaying: false, filename: '', transportError: '' });
       assert.equal(result.source.kind, 'none'); assert.equal(result.source.status, 'idle');
       assert.equal(result.source.errorMessage, ''); assert.equal(result.queue.length, 0);
@@ -151,11 +159,8 @@ function makeWav() {
         await hold(page, scenario.boundary, scenario.reject);
         if (scenario.replacement) {
           await upload(page, 'B.wav', 2);
-          await page.locator('#queueList [role="button"]').last().click();
-          await page.waitForFunction(async () => {
-            const { state } = await import('/src/js/core/state.js');
-            return state.audio.filename === 'B.wav' && state.source.status === 'active';
-          });
+          await page.locator('#queueList .q-play').last().click();
+          await page.waitForFunction(() => window.rc04.loaded());
           if (!scenario.playing) await page.locator('#btnStop').click();
           await page.evaluate(async () => {
             const { AudioEngine } = await import('/src/js/audio/audio-engine.js');
@@ -178,9 +183,27 @@ function makeWav() {
         assert.deepEqual(after.writes, []); assert.deepEqual(page.errors, []);
         if (scenario.boundary === 'resume') assert.ok(!after.calls.includes('A.play'));
         if (scenario.replacement) {
-          assert.equal(after.currentIsReplacement, true); assert.equal(after.graphReady, true);
+          assert.equal(after.currentIsReplacement, true);
           assert.equal(after.audio.isPlaying, scenario.playing); assert.equal(after.media.paused, !scenario.playing);
           assert.ok(!after.status.includes('Playback failed'));
+          // A paused replacement owns its graph but has no current PCM.
+          // Check for stale writes before starting B to prove it can produce.
+          if (!scenario.playing) {
+            assert.equal(after.sampleReady, false);
+            assert.equal(after.levelStatus, 'paused');
+            await page.locator('#btnPlay').click();
+          }
+          const sample = await page.waitForFunction(() => {
+            const s = window.rc04.read();
+            return s.ready && s.spectrum && {
+              current: window.rc04.current(),
+              run: s.measurement.profile.runId, spectrumRun: s.spectrum.runId,
+            };
+          });
+          const view = await sample.jsonValue();
+          assert.equal(view.current, true);
+          assert.equal(view.run, view.spectrumRun);
+          if (before.runId) assert.equal(view.run, before.runId);
         } else assertIdle(after);
         evidence.push({ case: scenario.name, passed: true, before, after, pageErrors: page.errors });
       } catch (error) {

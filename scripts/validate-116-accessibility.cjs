@@ -157,7 +157,8 @@ async function run(page, edition, width, base) {
   await page.evaluate(() => { delete activeMedia().duration; }); await frames(page);
   assert.equal(await slider.getAttribute('aria-valuemax'), '80'); checked('unavailable duration resets and recovers');
 
-  await page.locator('#fileInput').setInputFiles([payload('same.wav', 90), payload('same.wav', 100)]);
+  const finalDuration = 100;
+  await page.locator('#fileInput').setInputFiles([payload('same.wav', 90), payload('same.wav', finalDuration)]);
   await page.locator('#btnToggleQueue').click();
   assert.equal(await page.locator('.queue-item > button.q-play + button.q-remove').count(), 3);
   assert.equal(await page.locator('.queue-item[role], .queue-item[tabindex], .queue-item button button').count(), 0);
@@ -178,8 +179,8 @@ async function run(page, edition, width, base) {
   assert.equal(await page.evaluate(() => activeMedia() === selectedMedia && playCalls === savedPlayCalls && activeMedia().paused), true);
   await visibleFocus(page.locator('.q-remove').nth(0)); checked('Space removes once without selecting/playing; successor focus');
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => activeMedia()?.duration === 100 && document.getElementById('btnPlay').textContent === 'Play'
-    && document.getElementById('scrubberCanvas').getAttribute('aria-disabled') === 'false');
+  await page.waitForFunction(duration => activeMedia()?.duration === duration && document.getElementById('btnPlay').textContent === 'Play'
+    && document.getElementById('scrubberCanvas').getAttribute('aria-disabled') === 'false', finalDuration);
   assert.equal(await page.evaluate(() => activeMedia().paused), true);
   await frames(page); await visibleFocus(page.locator('.q-remove').nth(0)); checked('active removal hands off paused intent and focus');
   await page.keyboard.press('Shift+Tab'); await visibleFocus(page.locator('.q-play'));
@@ -226,7 +227,11 @@ async function run(page, edition, width, base) {
     await frames(page); await unavailable(slider);
     await page.locator('#btnSourceFile').click(); await frames(page); await unavailable(slider);
     await page.locator('#btnToggleQueue').click(); await page.locator('.q-play').click();
-    await page.waitForFunction(() => document.getElementById('btnPlay').textContent === 'Pause');
+    // Play can resolve before metadata. Wait for the surviving Queue item
+    // and its actual duration before seeking to the natural EOF boundary.
+    await page.waitForFunction(duration => document.getElementById('btnPlay').textContent === 'Pause'
+      && activeMedia()?.duration === duration
+      && document.getElementById('scrubberCanvas').getAttribute('aria-disabled') === 'false', finalDuration);
   }
   checked('Mic/Stream and idle File expose no stale seek values');
   await page.evaluate(() => { activeMedia().currentTime = activeMedia().duration - .05; });

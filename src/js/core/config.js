@@ -20,9 +20,9 @@ function defaultOrb(identity) {
    CONFIG — Canonical truth (never mutated)
    ========================================================================== */
 const CONFIG = deepFreeze({
-  // AP116 M4. Default PCM analysis policy, outside persisted Scene settings.
-  // A 103 ms worker interruption exhausted the M2 pool at 44.1 kHz.
-  // Allow ~50% headroom, rounded up to complete packets at the context rate.
+  // AP116 M5. Capture capacity and display freshness are independent.
+  // A measured 267 ms buffer return plus 12 ms to fill a packet at
+  // 44.1 kHz, with 25% headroom. Round up to whole packets at each rate.
   levelProbe: {
     queryKey: "ap116Levels", // Optional console readings only.
     engineKey: "ap116Engine", // "legacy" requests the deprecated rollback path.
@@ -30,7 +30,8 @@ const CONFIG = deepFreeze({
     windowMs: 20,
     hopMs: 10,
     packetFrames: 512,
-    poolMs: 160,
+    poolMs: 350,
+    freshnessMs: 160, // Preserve M4's age limit plus each measurement's hop.
   },
   // URL/protocol resource admission, not limits on Scene configuration itself.
   // 64 MiB accommodates 4096 fully independent Orbs with all 256 selections

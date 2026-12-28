@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
+import { CONFIG } from "../src/js/core/config.js";
+import { packetCapacity } from "../src/js/audio/level-probe.js";
 import { installCapture, installLevelWorker } from "../src/js/audio/level-pipeline.js";
 import { createLevelRun } from "../src/js/audio/level-run.js";
 import { createSpectrumKernel } from "../src/js/audio/spectrum.js";
@@ -82,6 +84,32 @@ test("M2: a stalled worker drops exact intervals and requires fresh window suppo
   f.consume(); f.display();
   const fresh = f.views.at(-1).measurement;
   assert.deepEqual([fresh.startFrame, fresh.endFrame, fresh.missingFrames, fresh.L.rms], [113, 121, 5, 2]);
+});
+
+test("M5: retain 300 ms of unreturned audio and count overflow at the exact bound", () => {
+  const { packetFrames } = CONFIG.levelProbe;
+  for (const rate of [32000, 44100, 48000, 96000]) {
+    const poolSize = packetCapacity(CONFIG.levelProbe, rate);
+    const f = fixture({ packetFrames, poolSize, windowFrames: packetFrames });
+    const capacity = poolSize * packetFrames;
+    const block = Array(128).fill(.5);
+    const sent = Math.ceil(rate * .3 / block.length) * block.length;
+    for (let frame = 0; frame < sent; frame += block.length) f.send(frame, block);
+    assert.equal(f.packets.length, Math.floor(sent / packetFrames));
+    assert.equal(f.packets.at(-1).dropped, 0);
+    for (let frame = sent; frame < capacity + block.length; frame += block.length) f.send(frame, block);
+    assert.equal(f.packets.length, poolSize);
+    while (f.packets.length) { f.consume(); f.recycle(); f.display(); }
+    assert.equal(f.views.at(-1).measurement.endFrame, capacity);
+    assert.equal(f.views.at(-1).measurement.missingFrames, 0);
+    f.send(capacity + block.length, Array(packetFrames).fill(.25));
+    f.consume(); f.display();
+    const v = f.views.at(-1);
+    assert.equal(v.dropped, block.length);
+    assert.deepEqual(v.measurement.firstGap, { startFrame: capacity, endFrame: capacity + block.length });
+    assert.equal(v.measurement.missingFrames, block.length);
+    assert.equal(v.measurement.L.rms, .25);
+  }
 });
 
 test("M2: a stalled display coalesces summaries while the worker keeps recycling", () => {
