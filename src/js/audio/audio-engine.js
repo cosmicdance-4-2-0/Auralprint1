@@ -387,10 +387,8 @@ const AudioEngine = (() => {
       releaseMediaElement(nextMediaEl, url);
     };
 
-    nextMediaEl.addEventListener("loadeddata", () => {
-      if (isCurrentMedia() && mediaObjectUrl === url) mediaObjectUrl = null;
-      revokeObjectUrl(url);
-    }, { once: true, ...sig });
+    // Chromium can reopen the File after a page freeze. Keep its URL
+    // until the owning media element is released or playback fails.
     nextMediaEl.addEventListener("error", () => {
       if (isCurrentMedia() && mediaObjectUrl === url) mediaObjectUrl = null;
       revokeObjectUrl(url);

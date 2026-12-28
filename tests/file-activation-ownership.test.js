@@ -484,3 +484,26 @@ test("F4-CLEANUP-01: engine media identity protects direct API replacement witho
   assert.deepEqual(h.nodes.map(n => n.disconnects), nodes);
   assert.equal(h.streams.mic.getTracks()[0].stops, 0);
 });
+
+test("M5: a paused File retains its URL until replacement or teardown", async t => {
+  const h = await harness(t);
+  assert.ok((await h.load("A.wav")).ok);
+  const a = h.engine.getMediaEl(), first = a.src;
+  a.dispatchEvent(new Event("loadeddata"));
+  a.pause();
+  assert.deepEqual(h.revoked, []);
+  await h.engine.playPause();
+  assert.equal(a.paused, false);
+  assert.deepEqual(h.revoked, []);
+
+  h.select(2);
+  assert.ok((await h.load("B.wav")).ok);
+  const b = h.engine.getMediaEl(), second = b.src;
+  assert.notEqual(second, first);
+  b.dispatchEvent(new Event("loadeddata"));
+  a.dispatchEvent(new Event("error"));
+  assert.deepEqual(h.revoked, [first]);
+  await h.manager.teardownActiveSource();
+  await h.manager.teardownActiveSource();
+  assert.deepEqual(h.revoked, [first, second]);
+});
