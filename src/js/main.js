@@ -28,8 +28,31 @@ const visualizerFrameContext = {
   analysisFrame,
 };
 
-function onAnimationFrame(tsMs) {
+function requestFrame() {
   requestAnimationFrame(onAnimationFrame);
+}
+
+function expiredView(frame) {
+  // A missing FFT during warmup or after a gap has no age. It must
+  // reach consumers immediately, as must measured silence and faults.
+  return frame.engine === "pcm" && (frame.status === "stale" ||
+    (frame.ready && !frame.spectrum.ready && Number.isFinite(frame.spectrum.ageFrames)));
+}
+
+function onAnimationFrame(tsMs) {
+  // A long draw can leave the worker waiting for its display slot. Allow
+  // one paint opportunity for the coalesced reply before drawing a fallback.
+  // If still late, show the interruption and keep yielding between draws
+  // so a recovered worker can catch up even under sustained load.
+  const wasExpired = expiredView(analysisFrame);
+  let expired = false;
+  try {
+    updateAnalysisFrame(analysisFrame, AudioEngine.sample(), state.bands);
+    expired = expiredView(analysisFrame);
+  } finally {
+    requestAnimationFrame(expired ? requestFrame : onAnimationFrame);
+  }
+  if (expired && !wasExpired) return;
 
   resizeCanvasToDisplaySize();
 
@@ -45,7 +68,6 @@ function onAnimationFrame(tsMs) {
   const nowSec = performance.now() / 1000;
 
   UI.updateCamera(motionDtSec);
-  updateAnalysisFrame(analysisFrame, AudioEngine.sample(), state.bands);
 
   visualizerFrameContext.dtSec = dtSec;
   visualizerFrameContext.motionDtSec = motionDtSec;
@@ -114,7 +136,7 @@ async function main() {
   window.addEventListener("resize", resizeCanvasToDisplaySize);
   document.addEventListener("visibilitychange", rebaseVisualFrameClock);
 
-  requestAnimationFrame(onAnimationFrame);
+  requestFrame();
 }
 
 main();

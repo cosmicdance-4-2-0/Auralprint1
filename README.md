@@ -54,6 +54,8 @@ File, Mic and Stream use the same pre-volume tap. A zero-output AudioWorklet pas
 
 The engine reserves 350 ms of PCM rounded up to complete packets. At 48 kHz that is 33 stereo packets (132 KiB of sample storage). The display keeps its shorter freshness limit of 160 ms rounded up to packets plus the relevant hop. A late worker can catch up while old values are withheld. Playback continues independently.
 
+After a slow draw, the first worker reply can already be too old to use. On the first expired PCM level or spectrum, the app leaves the canvas alone, lets one browser refresh pass and samples again. If the reply is still late, the Ring disappears and dominant color falls back to the Scene’s fixed color. While results remain expired, the app draws on alternate refreshes to give incoming replies time to arrive. Fresh results restore normal scheduling. Silence, initial FFT warmup, detected gaps and source interruptions bypass the retry. No expired result drives a new particle.
+
 Capture begins when buffer ownership arrives. An overrun drops analysis input and resets overlap. A valid window must lie entirely after the gap. A seek, pause, source change or interruption ends the run. Incomplete tails are discarded. Trailing loss can remain unknown without a later packet.
 
 **Deprecated compatibility path.** Use `?ap116Engine=legacy` before any fragment to compare the former AnalyserNode response. Contexts with no AudioWorklet also use this labeled compatibility path. Neither path runs alongside the other. A stalled worker, blocked module or processing error reports the interruption without substituting legacy scores. Reload without the flag to return to the default. The flag is outside Scene presets, but copied URLs can retain the query.
