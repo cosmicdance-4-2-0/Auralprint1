@@ -8,6 +8,8 @@ This document owns the plan, milestone acceptance and deferrals. [README](README
 
 The owner requested the sample-clocked engine as the branch default after M2. M3 adds calibrated spectra and a power-conserving partition for the existing band edges. M4 supplies the visual response through the existing AnalysisFrame. This branch supersedes the legacy overlap rule for measured power only. The historical release and its compatibility tests retain AUD-004. Schema 16, numeric band IDs, selection rules and Build 118 table expansion remain separate. See [behavior and comparison switches](README.md#sample-clocked-pcm-analysis).
 
+M5 uses a fixed dB scale for the Inspector bars, Ring and band-targeted Orbs. Check motion and contrast with a saved multi-Orb Scene on Stream input. The power readout and dominant band use the linear measurements.
+
 M5 separates capture storage from display freshness after short worker interruptions exhausted the M4 pool. The automated comparison covers archived Build 116, default PCM and deprecated rollback, including imported Scenes, sharing, recording and teardown. It uses generated audio and local Chromium. Analysis can still become unavailable during a scheduling stall. See [the diagnostic counters and comparison procedure](README.md#sample-clocked-pcm-analysis).
 
 **M5 device acceptance remains open.** Keep the deprecated analyzer for rollback. Before removal, compare saved Scenes, cost, foreground and background behavior and playback/recording continuity on desktop and constrained hardware. Check real File, Mic and Stream permissions, interruptions and unsupported contexts, then resolve the compatibility policy with the owner. This branch carries no release or deployment approval.

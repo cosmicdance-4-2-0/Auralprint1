@@ -94,7 +94,8 @@ function createAnalysisPanelUi({
       const size = settings.audio.fftSize;
       const resolution = m.sampleRateHz
         ? ` • ${fmt(m.sampleRateHz / size, 2)} Hz/bin • ${fmt(1000 * size / m.sampleRateHz, 1)} ms window` : "";
-      engine = `PCM • ${frame.status}${resolution} • `;
+      const { floor, knee, ratio } = CONFIG.levelProbe.bandDisplayDb;
+      engine = `PCM • ${frame.status}${resolution} • Band display ${floor} to 0 dB (unit RMS), ${ratio}:1 above ${knee} dB • `;
     } else if (frame?.engine === "legacy") {
       engine = frame.status === "no-worklet" ? "AudioWorklet unavailable • Legacy analysis (deprecated) • "
         : "Legacy analysis (deprecated) • ";

@@ -164,10 +164,16 @@ function installReader(expected) {
     await builtPage.goto(`${origin}/dist/auralprint_${version.slice(1)}.html` + (query || '?ap116Levels=1'));
     const builtArtifact = { acquisitionStubbed: true, sessions: [] };
     for (const mode of ['stereo', 'dual-mono', 'mono', 'unknown']) {
-      await builtPage.evaluate(async mode => {
+      await builtPage.evaluate(async ({ mode, engine }) => {
         const ctx = new AudioContext(); await ctx.resume();
         const streamDestination = ctx.createMediaStreamDestination();
-        const merge = ctx.createChannelMerger(2); merge.connect(streamDestination);
+        const merge = ctx.createChannelMerger(2);
+        if (mode === 'dual-mono' && engine === 'pcm') {
+          // A shared tone at 0.01 RMS must move the display without changing the tap.
+          const scale = ctx.createGain();
+          scale.gain.value = Math.SQRT2 * 0.01;
+          merge.connect(scale).connect(streamDestination);
+        } else merge.connect(streamDestination);
         const left = ctx.createOscillator(), right = ctx.createOscillator();
         left.frequency.value = 440; right.frequency.value = 880;
         if (mode === 'mono') { streamDestination.channelCount = 1; merge.disconnect(); left.connect(streamDestination); }
@@ -176,7 +182,7 @@ function installReader(expected) {
         if (mode === 'unknown') streamDestination.stream.getAudioTracks()[0].getSettings = () => ({});
         window.diagnosticSource = { ctx, left, right, stream: streamDestination.stream };
         navigator.mediaDevices.getDisplayMedia = async request => { window.diagnosticRequest = request; return streamDestination.stream; };
-      }, mode);
+      }, { mode, engine });
       await builtPage.locator('#btnSourceStream').click();
       await builtPage.waitForFunction(() => document.querySelector('#audioStatus').textContent.startsWith('Stream live:'));
       await builtPage.waitForTimeout(1000);
@@ -206,6 +212,20 @@ function installReader(expected) {
             assert.match(status, /Bands: stereo$/);
           }
         }
+      }
+      if (engine === 'pcm' && mode === 'dual-mono') {
+        assert.ok(Math.abs(tap.C.rms - 0.01) < 0.0005, 'Unexpected Stream RMS');
+        await builtPage.evaluate(() => document.querySelector('#btnOpenAnalysis').click());
+        const displayed = await builtPage.waitForFunction(() => {
+          const bars = document.querySelectorAll('.bandFill');
+          if (bars.length === 256) return Math.max(...Array.from(bars, el => parseFloat(el.style.width)));
+        }, null, { timeout: 5000 });
+        const peak = await displayed.jsonValue();
+        await displayed.dispose();
+        // A coherent 0.01 RMS tone gives 71.4% before window and band-edge splitting.
+        assert.ok(peak >= 60 && peak <= 72, `0.01 RMS Stream peak displayed at ${peak}%`);
+        builtArtifact.streamPeakPercent = peak;
+        await builtPage.evaluate(() => document.querySelector('#btnOpenAnalysis').click());
       }
       const request = await builtPage.evaluate(() => window.diagnosticRequest);
       assert.deepEqual(request, { video: true, audio: { channelCount: { ideal: 2 }, echoCancellation: { ideal: false }, noiseSuppression: { ideal: false }, autoGainControl: { ideal: false } } });

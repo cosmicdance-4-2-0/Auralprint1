@@ -3,7 +3,7 @@ import { CONFIG } from "../core/config.js";
 import { runtime } from "../core/preferences.js";
 import { state } from "../core/state.js";
 import { BandBankController } from "./band-bank-controller.js";
-import { BandBank } from "./band-bank.js";
+import { BandBank, bandDisplay01 } from "./band-bank.js";
 import { createLevelProbe } from "./level-probe.js";
 
 function selectAudioTrack(audioTracks) {
@@ -647,7 +647,7 @@ const AudioEngine = (() => {
       const out = channels[id].energies01;
       const input = spectrum?.channels[id] ?? spectrum?.channels.C;
       if (!input) out.fill(0);
-      else for (let i = 0; i < out.length; i++) out[i] = clamp(input.response[i], 0, 1);
+      else for (let i = 0; i < out.length; i++) out[i] = bandDisplay01(input.response[i]);
     }
     BandBank.updateGlobalDominant(spectrum?.winners[0] ?? null);
   }

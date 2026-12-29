@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createAnalysisFrame, updateAnalysisFrame } from "../src/js/audio/analysis-frame.js";
 import { selectOrbAnalysis } from "../src/js/render/visualizer-runtime.js";
+import { bandDisplay01 } from "../src/js/audio/band-bank.js";
 import { ColorPolicy } from "../src/js/render/color-policy.js";
 
 function view() {
@@ -58,4 +59,33 @@ test("M4: targeted response averages visual values but ranks raw local power", (
   assert.equal(frame.spectrum.ready, false);
   assert.equal(frame.measurement, null);
   assert.equal(frame.channels.C.waveform, null);
+});
+
+test("M5: fixed band scale preserves silence, 20 dB steps and the upper limit", () => {
+  for (const x of [0, -1, NaN, Infinity, 1e-6, 10 ** (-90 / 20)]) assert.equal(bandDisplay01(x), 0);
+  for (const [rms, expected] of [[0.0001, 1 / 7], [0.001, 3 / 7], [0.01, 5 / 7]]) {
+    assert.ok(Math.abs(bandDisplay01(rms) - expected) < 1e-12);
+  }
+  assert.ok(Math.abs(bandDisplay01(10 ** (-30 / 20)) - 6 / 7) < 1e-12);
+  assert.ok(Math.abs(bandDisplay01(0.1) - 19 / 21) < 1e-12);
+  // The adjacent bands of a 2048 Hz, 0.4 peak tone at 44.1 kHz.
+  assert.ok(bandDisplay01(0.105) < bandDisplay01(0.263));
+  for (const x of [1, 2]) assert.equal(bandDisplay01(x), 1);
+});
+
+test("M5: broad targets average displayed bands and saturated peaks still rank by power", () => {
+  const { sample, state, read } = view();
+  const powers = [1, 2, 0.0001, 0];
+  const channel = { powers };
+  sample.spectrum = { channels: { C: channel, L: channel, R: channel }, winners: [1] };
+  state.lowHz = [0, 20, 30, 40];
+  state.highHz = [20, 30, 40, Infinity];
+  state.channels.R.energies01 = powers.map(p => bandDisplay01(Math.sqrt(p)));
+  const orb = { chanId: "R", bandIds: [0, 1, 2, 3] };
+  const f = read();
+  const target = selectOrbAnalysis(orb, f);
+  assert.equal(target.selectedDominantBandIndex, 1);
+  assert.ok(Math.abs(target.energyOverride01 - (2 + 5 / 7) / 4) < 1e-12);
+  assert.equal(f.channels.R.energy01, 0.25);
+  assert.deepEqual(powers, [1, 2, 0.0001, 0]);
 });

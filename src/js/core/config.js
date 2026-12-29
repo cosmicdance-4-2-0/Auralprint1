@@ -26,6 +26,9 @@ const CONFIG = deepFreeze({
   levelProbe: {
     queryKey: "ap116Levels", // Optional console readings only.
     engineKey: "ap116Engine", // "legacy" requests the deprecated rollback path.
+    // Visual range only. Keep 60 dB of quiet detail and fit the top 30 dB
+    // into the last 10 dB of travel so loud adjacent bands stay distinct.
+    bandDisplayDb: { floor: -90, knee: -30, ratio: 3 },
     smoothingReferenceHz: 60, // Existing retention factor at nominal 60 Hz display cadence.
     windowMs: 20,
     hopMs: 10,

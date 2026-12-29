@@ -1,4 +1,5 @@
 import { clamp, lerp, fmt } from "../core/utils.js";
+import { CONFIG } from "../core/config.js";
 import { TAU } from "../core/constants.js";
 import { runtime, BAND_NAMES } from "../core/preferences.js";
 import { state } from "../core/state.js";
@@ -77,6 +78,17 @@ function computeInteriorEdges(mode, n, f0, f1) {
     if (edges[i] < edges[i - 1]) throw new RangeError("Reversed interior frequency.");
   }
   return edges;
+}
+
+// Map smoothed linear band RMS once, where the spectrum becomes a visual
+// frame. A fixed scale keeps a quiet band quiet even if it is the only one.
+function bandDisplay01(rms) {
+  if (!(rms > 0) || !Number.isFinite(rms)) return 0;
+  const { floor, knee, ratio } = CONFIG.levelProbe.bandDisplayDb;
+  const db = 20 * Math.log10(rms);
+  const distance = Math.min(db, knee) - floor + Math.max(0, db - knee) / ratio;
+  const span = knee - floor + (0 - knee) / ratio; // 0 dB at unit RMS.
+  return clamp(distance / span, 0, 1);
 }
 
 const BandBank = (() => {
@@ -233,4 +245,4 @@ const BandBank = (() => {
   return { rebuild, bandIndexFromAngleRad, computeEnergiesFromAnalyser, updateGlobalDominant, getBandRangeData, formatBandRangeText };
 })();
 
-export { hzToMel, melToHz, hzToBark, barkToHz, hzToErb, erbToHz, computeInteriorEdges, BandBank };
+export { hzToMel, melToHz, hzToBark, barkToHz, hzToErb, erbToHz, computeInteriorEdges, bandDisplay01, BandBank };

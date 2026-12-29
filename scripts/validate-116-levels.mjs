@@ -429,6 +429,11 @@ async function defaultEngine() {
         expect(drive.selectedDominantBandIndex === 210 && drive.energyOverride01 === (e[41] + e[210]) / 2,
           "Orb target selection changed");
         expect(frame.spectrum.energies01 === e, "Ring and global C diverged");
+        // A quiet band must retain visual range alongside a much stronger one.
+        const lowRms = result.channels.C.response[41];
+        expect(lowRms > 0 && near(e[41], (20 * Math.log10(lowRms) + 90) / 70) &&
+          e[210] > e[41] && e[210] < 1,
+          "Expected a fixed dB display scale before averaging Orb targets");
         const pair = { winner: frame.spectrum.dominantIndex, lowPower: p[41], highPower: p[210] };
         preferences.visuals.particleColor = "#123456";
         resolveSettings();
